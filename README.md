@@ -2,7 +2,7 @@
 
 MDLight is a small native macOS Markdown reader and editor.
 
-It is intentionally built with AppKit and `NSTextView`, without Electron, WebKit, npm packages, or runtime dependencies.
+It is intentionally built with AppKit and `NSTextView`, without Electron, WebKit, npm packages, or runtime dependencies. The whole app is a handful of Swift files compiled with `swiftc`.
 
 ## Build
 
@@ -22,11 +22,7 @@ build/MDLight.app
 make install
 ```
 
-This copies the app to:
-
-```text
-~/Applications/MDLight.app
-```
+This copies the app to `~/Applications/MDLight.app` and installs the `mdlight` command-line tool to `/usr/local/bin` (falling back to `~/.local/bin` if needed).
 
 ## Make MDLight the default app for Markdown files
 
@@ -43,8 +39,80 @@ You can also do it from Finder:
 
 ## Features
 
-- Open `.md`, `.markdown`, `.mdown`, and `.mkd` files from Finder or File > Open.
-- Save edits with `Cmd-S`.
-- Reader, editor, and split modes.
-- Reading settings for font family, font size, line width, and theme.
-- Fast native rendering for common Markdown: headings, paragraphs, emphasis, inline code, fenced code blocks, lists, blockquotes, links, rules, and simple tables.
+### Reading
+
+- **Three view modes** — Reader, Editor, and Split (`Cmd-1/2/3` or the toolbar icons). The editor is plain monospaced Markdown; the reader is fully rendered.
+- **Native titlebar toolbar** — outline toggle, view mode, highlighter, find, and an **Aa** popover with the reading settings: font (Sans / Serif / Mono), size, line width (Narrow to Full), and theme (System / Light / Sepia / Dark). All settings persist.
+- **Document outline** — a sidebar listing every heading, indented by level (`Cmd-0` or the sidebar toolbar button). Click a heading to jump to it in whichever pane is active.
+- **Find** — `Cmd-F` opens the native find bar in the reader or editor; `Cmd-Option-F` adds find-and-replace in the editor; `Cmd-G`/`Shift-Cmd-G` step through matches.
+- **Open Recent that actually persists** — the recents menu survives app relaunches (MDLight keeps its own list in addition to the system one).
+
+### Markdown rendering
+
+Fast native rendering (no web view) for:
+
+- Headings, paragraphs, horizontal rules, blockquotes.
+- Emphasis: `*italic*`, `**bold**`, `***bold italic***`, `~~strikethrough~~`, `==highlight==`, and `` `inline code` `` — including nesting.
+- Lists (bulleted, numbered, nested) and task lists (`- [ ]` / `- [x]` render as checkboxes).
+- **Real tables** with borders, a styled header row, and column alignment from the `:---:` separator row.
+- **Fenced code blocks with syntax highlighting** — a built-in, dependency-free tokenizer colors comments, strings, numbers, and keywords for Swift, JavaScript/TypeScript, Python, Go, Rust, C/C++, Java/Kotlin, JSON, shell, and YAML. Unknown languages render plain.
+- **Local images** — `![alt](path)` loads files relative to the document (absolute and `~` paths too), scaled to the line width and cached. Missing or remote images show an `[alt]` placeholder.
+- **Smart links** — relative links to other Markdown files open in MDLight (so a folder of docs becomes navigable); other local files open in their default app; web links open in the browser.
+- `<mark>` HTML tags, including `style="background:#RRGGBB"` colors.
+
+### Highlighter
+
+A real marker pen for reading:
+
+- **Five pen colors** (Yellow, Green, Pink, Blue, Orange) — picker next to the marker button in the toolbar. Your pen choice persists.
+- `Cmd-Shift-H` toggles a highlight on the current selection; selecting an already-highlighted passage removes it.
+- **Highlighter mode** (`Cmd-Option-H` or the marker button): the cursor becomes a marker pen tinted with your color, and anything you select in the reader is highlighted instantly.
+- Highlights are saved **in the file**: yellow as `==text==`, other colors as `<mark style="background:#…">text</mark>` — both render in Obsidian and most Markdown tools, so your annotations travel with the document.
+- Selections spanning bold text, links, wrapped lines, or multiple paragraphs are handled correctly (one highlight per paragraph). On the dark theme, light highlights automatically get dark text for contrast.
+
+### Agent-friendly
+
+Designed to sit open while an AI agent (or any other program) works on your Markdown files:
+
+- **Live reload** — when the file changes on disk, the view refreshes in place within a fraction of a second, preserving your scroll position and selection. Unsaved local edits are never overwritten. Works with atomic saves (write-temp-then-rename), which is how most editors and agents write files.
+- **Change flashes** — blocks that changed in a reload flash briefly, so you see at a glance what was just added or edited.
+- **Follow mode** — if you're scrolled to the bottom when the file grows, the view stays pinned to the bottom, like `tail -f`. Ideal for logs and streaming notes.
+- **Clickable checkboxes** — click a task checkbox in the reader to toggle it. The change is written back to the file as `[ ]`/`[x]` and autosaved, so plans double as live trackers that the agent can read.
+- **Statistics subtitle** — the window subtitle shows task progress (`7/23 tasks`), word count, and an approximate token count (View > Toggle Statistics).
+- **CLI and deep links** — see below.
+
+### CLI
+
+`make install` puts an `mdlight` command on your PATH:
+
+```sh
+mdlight notes.md                          # open a file
+mdlight a.md b.md c.md                    # open several
+mdlight --heading "Task 3" plan.md        # open and jump to a heading
+```
+
+The heading jump uses the `mdlight://` URL scheme, which any program can call directly:
+
+```text
+mdlight://open?file=/path/to/plan.md&heading=Task%203
+```
+
+This lets an agent end its work with a link that opens the exact section it wants you to review.
+
+### Export and print
+
+- **Print** (`Cmd-P`) paginates the rendered document natively, always on a white background regardless of your on-screen theme.
+- **Export as PDF** (File menu) does the same straight to a PDF file.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|----------|--------|
+| `Cmd-1` / `Cmd-2` / `Cmd-3` | Reader / Editor / Split mode |
+| `Cmd-0` | Toggle outline sidebar |
+| `Cmd-F` | Find |
+| `Cmd-Option-F` | Find and replace (editor) |
+| `Cmd-Shift-H` | Highlight selection |
+| `Cmd-Option-H` | Highlighter mode |
+| `Cmd-P` | Print |
+| `Cmd-S` | Save |

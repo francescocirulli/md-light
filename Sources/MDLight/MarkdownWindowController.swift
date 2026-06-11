@@ -1,21 +1,67 @@
 import AppKit
 
-final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NSWindowDelegate {
+final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSToolbarDelegate {
     private weak var markdownDocument: MarkdownDocument?
     private var settings = ReadingSettings.load()
     private var renderWorkItem: DispatchWorkItem?
     private var isApplyingDocumentText = false
+    private var headings: [OutlineHeading] = []
+    private var blocks: [RenderedBlock] = []
+    private var palette = ReaderPalette.palette(for: .system)
 
     private let rootView = MarkdownRootView()
-    private let toolbar = NSStackView()
     private let contentHost = PaneHostView()
     private let editorScrollView = NSScrollView()
     private let editorTextView = NSTextView()
     private let previewScrollView = NSScrollView()
-    private let previewTextView = NSTextView()
+    private let previewTextView = MarkerTextView()
+    private(set) var highlighterMode = false
     private let dividerView = SeparatorView()
+    private let outlineScrollView = NSScrollView()
+    private let outlineTableView = NSTableView()
+    private let outlineDividerView = SeparatorView()
 
-    private lazy var modeControl = segmented(["Read", "Edit", "Split"], action: #selector(modeChanged(_:)))
+    private lazy var viewModeGroup = NSToolbarItemGroup(
+        itemIdentifier: .viewMode,
+        images: [symbolImage("eye"), symbolImage("pencil"), symbolImage("rectangle.split.2x1")],
+        selectionMode: .selectOne,
+        labels: ["Read", "Edit", "Split"],
+        target: self,
+        action: #selector(viewModeChanged(_:))
+    )
+
+    private lazy var highlighterButton: NSButton = {
+        let button = NSButton(image: symbolImage("highlighter"), target: self, action: #selector(highlighterToggled(_:)))
+        button.setButtonType(.pushOnPushOff)
+        button.bezelStyle = .texturedRounded
+        return button
+    }()
+
+    private lazy var penPopUp: NSPopUpButton = {
+        let popUp = NSPopUpButton(frame: .zero, pullsDown: false)
+        popUp.controlSize = .small
+        popUp.font = .systemFont(ofSize: 11)
+        for pen in MarkerPen.pens {
+            let item = NSMenuItem(title: pen.name, action: nil, keyEquivalent: "")
+            item.image = circleImage(pen.color)
+            popUp.menu?.addItem(item)
+        }
+        popUp.target = self
+        popUp.action = #selector(penChanged(_:))
+        return popUp
+    }()
+
+    private lazy var appearanceButton = NSButton(image: symbolImage("textformat.size"), target: self, action: #selector(appearanceClicked(_:)))
+
+    private lazy var appearancePopover: NSPopover = {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        let controller = NSViewController()
+        controller.view = appearancePopoverContent()
+        popover.contentViewController = controller
+        return popover
+    }()
+
     private lazy var fontControl = segmented(ReaderFont.allCases.map(\.rawValue), action: #selector(fontChanged(_:)))
     private lazy var fontSizeControl = segmented(ReadingSettings.fontSizeOptions.map { "\(Int($0))" }, action: #selector(fontSizeChanged(_:)))
     private lazy var widthControl = segmented(ReadingSettings.lineWidthOptions.map(\.title), action: #selector(widthChanged(_:)))
@@ -40,6 +86,13 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         // controller and every target/action would silently die.
         window.delegate = self
         setupInterface()
+
+        let windowToolbar = NSToolbar(identifier: "MDLightToolbar")
+        windowToolbar.delegate = self
+        windowToolbar.displayMode = .iconOnly
+        windowToolbar.allowsUserCustomization = false
+        window.toolbar = windowToolbar
+        window.toolbarStyle = .unified
         applyDocumentText(markdownDocument.markdownText)
         applySettings(renderImmediately: true)
         window.center()
@@ -47,6 +100,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         DispatchQueue.main.async { [weak self] in
             self?.refreshLayout()
             self?.renderPreview()
+            self?.focusActivePane()
         }
     }
 
@@ -68,6 +122,20 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         guard !isApplyingDocumentText else { return }
         markdownDocument?.replaceTextFromEditor(editorTextView.string)
         scheduleRender()
+    }
+
+    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        guard let url = link as? URL, url.isFileURL else { return false }
+        if ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) {
+            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
+                if let error {
+                    NSAlert(error: error).runModal()
+                }
+            }
+            return true
+        }
+        NSWorkspace.shared.open(url)
+        return true
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -110,53 +178,201 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         guard let window else { return }
 
         window.contentView = rootView
-        setupToolbar()
         setupEditor()
         setupPreview()
+        setupOutline()
 
         contentHost.editorView = editorScrollView
         contentHost.previewView = previewScrollView
         contentHost.dividerView = dividerView
+        contentHost.addSubview(outlineScrollView)
+        contentHost.addSubview(outlineDividerView)
         contentHost.addSubview(dividerView)
         contentHost.addSubview(editorScrollView)
         contentHost.addSubview(previewScrollView)
 
-        rootView.addSubview(toolbar)
         rootView.addSubview(contentHost)
     }
 
-    private func setupToolbar() {
-        toolbar.orientation = .vertical
-        toolbar.alignment = .leading
-        toolbar.spacing = 7
-        toolbar.edgeInsets = NSEdgeInsets(top: 9, left: 12, bottom: 8, right: 12)
+    private func setupOutline() {
+        outlineScrollView.hasVerticalScroller = true
+        outlineScrollView.hasHorizontalScroller = false
+        outlineScrollView.autohidesScrollers = true
+        outlineScrollView.borderType = .noBorder
+        outlineScrollView.drawsBackground = false
 
-        let rowOne = NSStackView()
-        rowOne.orientation = .horizontal
-        rowOne.alignment = .centerY
-        rowOne.spacing = 9
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("heading"))
+        column.resizingMask = .autoresizingMask
+        outlineTableView.addTableColumn(column)
+        outlineTableView.headerView = nil
+        outlineTableView.backgroundColor = .clear
+        outlineTableView.intercellSpacing = NSSize(width: 0, height: 2)
+        outlineTableView.rowHeight = 22
+        outlineTableView.allowsEmptySelection = true
+        outlineTableView.allowsMultipleSelection = false
+        outlineTableView.style = .plain
+        outlineTableView.dataSource = self
+        outlineTableView.delegate = self
+        outlineTableView.target = self
+        outlineTableView.action = #selector(outlineRowClicked(_:))
 
-        rowOne.addArrangedSubview(label("Mode"))
-        rowOne.addArrangedSubview(modeControl)
-        rowOne.addArrangedSubview(spacer(width: 18))
-        rowOne.addArrangedSubview(label("Font"))
-        rowOne.addArrangedSubview(fontControl)
-        rowOne.addArrangedSubview(label("Size"))
-        rowOne.addArrangedSubview(fontSizeControl)
+        outlineScrollView.documentView = outlineTableView
+    }
 
-        let rowTwo = NSStackView()
-        rowTwo.orientation = .horizontal
-        rowTwo.alignment = .centerY
-        rowTwo.spacing = 9
+    // MARK: - Toolbar
 
-        rowTwo.addArrangedSubview(label("Width"))
-        rowTwo.addArrangedSubview(widthControl)
-        rowTwo.addArrangedSubview(spacer(width: 18))
-        rowTwo.addArrangedSubview(label("Theme"))
-        rowTwo.addArrangedSubview(themeControl)
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.outline, .viewMode, .highlighter, .flexibleSpace, .find, .appearance]
+    }
 
-        toolbar.addArrangedSubview(rowOne)
-        toolbar.addArrangedSubview(rowTwo)
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.outline, .viewMode, .highlighter, .find, .appearance, .flexibleSpace, .space]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        switch itemIdentifier {
+        case .outline:
+            return imageToolbarItem(itemIdentifier, symbol: "sidebar.left", label: "Outline", action: #selector(outlineItemClicked(_:)))
+        case .viewMode:
+            viewModeGroup.label = "View"
+            return viewModeGroup
+        case .highlighter:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Highlighter"
+            item.toolTip = "Highlighter mode: select text to highlight it"
+            let stack = NSStackView(views: [highlighterButton, penPopUp])
+            stack.orientation = .horizontal
+            stack.spacing = 2
+            item.view = stack
+            return item
+        case .find:
+            return imageToolbarItem(itemIdentifier, symbol: "magnifyingglass", label: "Find", action: #selector(findItemClicked(_:)))
+        case .appearance:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Appearance"
+            item.toolTip = "Font, size, width, and theme"
+            item.view = appearanceButton
+            return item
+        default:
+            return nil
+        }
+    }
+
+    private func imageToolbarItem(_ identifier: NSToolbarItem.Identifier, symbol: String, label: String, action: Selector) -> NSToolbarItem {
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.image = symbolImage(symbol)
+        item.label = label
+        item.toolTip = label
+        item.target = self
+        item.action = action
+        item.isBordered = true
+        return item
+    }
+
+    private func symbolImage(_ name: String) -> NSImage {
+        NSImage(systemSymbolName: name, accessibilityDescription: name) ?? NSImage()
+    }
+
+    private func appearancePopoverContent() -> NSView {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+
+        stack.addArrangedSubview(popoverRow("Font", fontControl))
+        stack.addArrangedSubview(popoverRow("Size", fontSizeControl))
+        stack.addArrangedSubview(popoverRow("Width", widthControl))
+        stack.addArrangedSubview(popoverRow("Theme", themeControl))
+        stack.layoutSubtreeIfNeeded()
+        stack.frame = NSRect(origin: .zero, size: stack.fittingSize)
+        return stack
+    }
+
+    private func popoverRow(_ title: String, _ control: NSView) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+
+        let field = label(title)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        row.addArrangedSubview(field)
+        row.addArrangedSubview(control)
+        return row
+    }
+
+    @objc private func outlineItemClicked(_ sender: Any?) {
+        toggleOutline()
+    }
+
+    @objc private func viewModeChanged(_ sender: NSToolbarItemGroup) {
+        setMode(ReadingMode(rawValue: sender.selectedIndex) ?? .reader)
+    }
+
+    @objc private func highlighterToggled(_ sender: NSButton) {
+        highlighterMode = sender.state == .on
+        updateHighlighterPresentation()
+    }
+
+    @objc private func penChanged(_ sender: NSPopUpButton) {
+        let index = max(0, sender.indexOfSelectedItem)
+        settings.markerPenName = MarkerPen.pens[min(index, MarkerPen.pens.count - 1)].name
+        settings.save()
+        updateHighlighterPresentation()
+    }
+
+    private func updateHighlighterPresentation() {
+        let pen = MarkerPen.pen(named: settings.markerPenName)
+        highlighterButton.contentTintColor = highlighterMode ? pen.color.blended(withFraction: 0.35, of: .black) : nil
+        previewTextView.highlighterCursor = highlighterMode ? highlighterCursor(for: pen) : nil
+        if let window {
+            window.invalidateCursorRects(for: previewTextView)
+        }
+    }
+
+    private func highlighterCursor(for pen: MarkerPen) -> NSCursor {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
+        let base = symbolImage("highlighter").withSymbolConfiguration(configuration) ?? symbolImage("highlighter")
+        let tinted = NSImage(size: base.size, flipped: false) { rect in
+            base.draw(in: rect)
+            (pen.color.blended(withFraction: 0.4, of: .black) ?? pen.color).set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        // Hot spot at the marker tip (lower left of the symbol).
+        return NSCursor(image: tinted, hotSpot: NSPoint(x: 3, y: tinted.size.height - 3))
+    }
+
+    private func circleImage(_ color: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 14, height: 14), flipped: false) { rect in
+            let oval = NSBezierPath(ovalIn: rect.insetBy(dx: 1.5, dy: 1.5))
+            color.setFill()
+            oval.fill()
+            NSColor.black.withAlphaComponent(0.25).setStroke()
+            oval.stroke()
+            return true
+        }
+    }
+
+    @objc private func findItemClicked(_ sender: Any?) {
+        focusActivePane()
+        let proxy = NSMenuItem()
+        proxy.tag = NSTextFinder.Action.showFindInterface.rawValue
+        activeTextView.performTextFinderAction(proxy)
+    }
+
+    @objc private func appearanceClicked(_ sender: NSButton) {
+        if appearancePopover.isShown {
+            appearancePopover.close()
+        } else {
+            appearancePopover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+        }
+    }
+
+    private var activeTextView: NSTextView {
+        settings.mode == .reader ? previewTextView : editorTextView
     }
 
     private func setupEditor() {
@@ -177,6 +393,8 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         editorTextView.isAutomaticQuoteSubstitutionEnabled = false
         editorTextView.isAutomaticDashSubstitutionEnabled = false
         editorTextView.isAutomaticTextReplacementEnabled = false
+        editorTextView.usesFindBar = true
+        editorTextView.isIncrementalSearchingEnabled = true
         editorTextView.delegate = self
 
         editorScrollView.documentView = editorTextView
@@ -198,7 +416,16 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         previewTextView.isEditable = false
         previewTextView.isSelectable = true
         previewTextView.allowsUndo = false
+        previewTextView.usesFindBar = true
+        previewTextView.isIncrementalSearchingEnabled = true
         previewTextView.delegate = self
+        previewTextView.onMouseSelection = { [weak self] in
+            guard let self, self.highlighterMode else { return }
+            self.highlightPreviewSelection()
+        }
+        previewTextView.onTaskClick = { [weak self] sourceLocation in
+            self?.toggleTask(atSourceLocation: sourceLocation) ?? false
+        }
 
         previewScrollView.documentView = previewTextView
     }
@@ -207,6 +434,66 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         isApplyingDocumentText = true
         editorTextView.string = text
         isApplyingDocumentText = false
+    }
+
+    /// Applies text that changed on disk: keeps the reading position (or follows
+    /// the bottom, tail-style), and briefly flashes the blocks that changed.
+    func applyExternalUpdate(_ text: String) {
+        let oldSource = editorTextView.string as NSString
+        var oldBlockTexts = Set<String>()
+        for block in blocks where NSMaxRange(block.sourceRange) <= oldSource.length {
+            oldBlockTexts.insert(oldSource.substring(with: block.sourceRange))
+        }
+
+        let editorOrigin = editorScrollView.contentView.bounds.origin
+        let editorSelection = editorTextView.selectedRange()
+
+        let previewClip = previewScrollView.contentView
+        let previewOrigin = previewClip.bounds.origin
+        let documentHeight = previewScrollView.documentView?.frame.height ?? 0
+        let wasAtBottom = previewClip.bounds.maxY >= documentHeight - 60
+
+        applyDocumentText(text)
+        let newLength = (text as NSString).length
+        editorTextView.setSelectedRange(NSRange(location: min(editorSelection.location, newLength), length: 0))
+        editorScrollView.contentView.scroll(to: editorOrigin)
+        editorScrollView.reflectScrolledClipView(editorScrollView.contentView)
+
+        renderWorkItem?.cancel()
+        renderPreview()
+
+        if let layoutManager = previewTextView.layoutManager, let container = previewTextView.textContainer {
+            layoutManager.ensureLayout(for: container)
+        }
+        if wasAtBottom {
+            let newHeight = previewScrollView.documentView?.frame.height ?? 0
+            previewClip.scroll(to: NSPoint(x: 0, y: max(0, newHeight - previewClip.bounds.height)))
+        } else {
+            let newHeight = previewScrollView.documentView?.frame.height ?? 0
+            let maxY = max(0, newHeight - previewClip.bounds.height)
+            previewClip.scroll(to: NSPoint(x: previewOrigin.x, y: min(previewOrigin.y, maxY)))
+        }
+        previewScrollView.reflectScrolledClipView(previewClip)
+
+        flashChangedBlocks(previousBlockTexts: oldBlockTexts)
+    }
+
+    private func flashChangedBlocks(previousBlockTexts: Set<String>) {
+        guard let layoutManager = previewTextView.layoutManager else { return }
+        let source = editorTextView.string as NSString
+        let flashColor = palette.link.withAlphaComponent(0.16)
+        var flashed = false
+        for block in blocks {
+            guard NSMaxRange(block.sourceRange) <= source.length else { continue }
+            guard !previousBlockTexts.contains(source.substring(with: block.sourceRange)) else { continue }
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: flashColor, forCharacterRange: block.previewRange)
+            flashed = true
+        }
+        guard flashed else { return }
+        let fullRange = NSRange(location: 0, length: (previewTextView.string as NSString).length)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            self?.previewTextView.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
+        }
     }
 
     private func applySettings(renderImmediately: Bool) {
@@ -226,9 +513,11 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         }
 
         let palette = ReaderPalette.palette(for: settings.theme)
+        self.palette = palette
         rootView.wantsLayer = true
         rootView.layer?.backgroundColor = palette.background.cgColor
         contentHost.palette = palette
+        outlineTableView.reloadData()
 
         editorTextView.backgroundColor = palette.background
         editorTextView.textColor = palette.foreground
@@ -247,7 +536,10 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     private func syncControls() {
-        modeControl.selectedSegment = settings.mode.rawValue
+        viewModeGroup.selectedIndex = settings.mode.rawValue
+        highlighterButton.state = highlighterMode ? .on : .off
+        penPopUp.selectItem(at: MarkerPen.pens.firstIndex { $0.name == settings.markerPenName } ?? 0)
+        updateHighlighterPresentation()
         fontControl.selectedSegment = ReaderFont.allCases.firstIndex(of: settings.font) ?? 0
         fontSizeControl.selectedSegment = ReadingSettings.fontSizeOptions.firstIndex(of: settings.fontSize) ?? 2
         widthControl.selectedSegment = ReadingSettings.lineWidthOptions.firstIndex(where: { $0.width == settings.lineWidth }) ?? 1
@@ -264,18 +556,27 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     private func refreshLayout() {
         let rootBounds = rootView.bounds
-        let toolbarHeight: CGFloat = 82
-        guard rootBounds.width > 0, rootBounds.height > toolbarHeight else {
+        guard rootBounds.width > 0, rootBounds.height > 0 else {
             DispatchQueue.main.async { [weak self] in
                 self?.refreshLayout()
             }
             return
         }
 
-        toolbar.frame = NSRect(x: 0, y: rootBounds.height - toolbarHeight, width: rootBounds.width, height: toolbarHeight)
-        contentHost.frame = NSRect(x: 0, y: 0, width: rootBounds.width, height: rootBounds.height - toolbarHeight)
+        contentHost.frame = rootBounds
 
-        let contentBounds = contentHost.bounds
+        var contentBounds = contentHost.bounds
+        if settings.showOutline {
+            let outlineWidth = min(250, max(170, floor(contentBounds.width * 0.22)))
+            outlineScrollView.isHidden = false
+            outlineDividerView.isHidden = false
+            outlineScrollView.frame = NSRect(x: contentBounds.minX, y: contentBounds.minY, width: outlineWidth, height: contentBounds.height)
+            outlineDividerView.frame = NSRect(x: contentBounds.minX + outlineWidth, y: contentBounds.minY, width: 1, height: contentBounds.height)
+            contentBounds = NSRect(x: contentBounds.minX + outlineWidth + 1, y: contentBounds.minY, width: contentBounds.width - outlineWidth - 1, height: contentBounds.height)
+        } else {
+            outlineScrollView.isHidden = true
+            outlineDividerView.isHidden = true
+        }
         switch settings.mode {
         case .reader:
             editorScrollView.isHidden = true
@@ -299,7 +600,6 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             previewScrollView.frame = NSRect(x: contentBounds.minX + editorWidth + dividerWidth, y: contentBounds.minY, width: previewWidth, height: contentBounds.height)
         }
 
-        toolbar.layoutSubtreeIfNeeded()
         contentHost.layoutSubtreeIfNeeded()
         updatePreviewGeometry()
     }
@@ -314,18 +614,370 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     private func renderPreview() {
-        let rendered = MarkdownRenderer.render(editorTextView.string, settings: settings)
-        previewTextView.textStorage?.setAttributedString(rendered)
+        let baseURL = markdownDocument?.fileURL?.deletingLastPathComponent()
+        let result = MarkdownRenderer.renderDocument(editorTextView.string, settings: settings, baseURL: baseURL)
+        previewTextView.textStorage?.setAttributedString(result.attributedString)
         previewTextView.setSelectedRange(NSRange(location: 0, length: 0))
+        headings = result.headings
+        blocks = result.blocks
+        outlineTableView.reloadData()
+        updateStatistics(result)
+    }
+
+    private func updateStatistics(_ result: MarkdownRenderResult) {
+        guard settings.showStats else {
+            window?.subtitle = ""
+            return
+        }
+        let text = editorTextView.string
+        let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+        let tokens = max(1, text.utf8.count / 4)
+
+        var parts: [String] = []
+        if result.tasksTotal > 0 {
+            parts.append("\(result.tasksCompleted)/\(result.tasksTotal) tasks")
+        }
+        parts.append("\(formatCount(words)) words")
+        parts.append("~\(formatCount(tokens)) tokens")
+        window?.subtitle = parts.joined(separator: "  ·  ")
+    }
+
+    private func formatCount(_ value: Int) -> String {
+        value >= 10_000 ? String(format: "%.1fk", Double(value) / 1000) : "\(value)"
+    }
+
+    func toggleStats() {
+        settings.showStats.toggle()
+        settings.save()
+        renderPreview()
+    }
+
+    // Toggles the [ ]/[x] state of the task whose line starts at the given
+    // source offset, and autosaves so external tools see the change immediately.
+    private func toggleTask(atSourceLocation location: Int) -> Bool {
+        let source = editorTextView.string as NSString
+        guard source.length > 0, location < source.length else { return false }
+
+        var lineStart = 0
+        var lineEnd = 0
+        var contentsEnd = 0
+        source.getLineStart(&lineStart, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+        let lineRange = NSRange(location: lineStart, length: contentsEnd - lineStart)
+        let line = source.substring(with: lineRange) as NSString
+
+        let replacement: String
+        var boxRange = line.range(of: "[ ]")
+        if boxRange.location != NSNotFound {
+            replacement = "[x]"
+        } else {
+            boxRange = line.range(of: "[x]")
+            if boxRange.location == NSNotFound {
+                boxRange = line.range(of: "[X]")
+            }
+            guard boxRange.location != NSNotFound else { return false }
+            replacement = "[ ]"
+        }
+
+        let wasClean = !(markdownDocument?.isDocumentEdited ?? true)
+        replaceEditorText(in: NSRange(location: lineStart + boxRange.location, length: boxRange.length), with: replacement)
+        if wasClean, markdownDocument?.fileURL != nil {
+            markdownDocument?.save(nil)
+        }
+        return true
+    }
+
+    func toggleOutline() {
+        settings.showOutline.toggle()
+        applySettings(renderImmediately: false)
+    }
+
+    func toggleHighlighterMode() {
+        highlighterMode.toggle()
+        syncControls()
+    }
+
+    @objc func highlightSelection(_ sender: Any?) {
+        if window?.firstResponder === editorTextView, editorTextView.selectedRange().length > 0 {
+            let source = editorTextView.string as NSString
+            let selection = trimmedRange(editorTextView.selectedRange(), in: source)
+            let segments = paragraphSegments(in: selection, of: source)
+                .map { extendOverInlineMarkup(trimmedRange($0, in: source), in: source) }
+                .filter { $0.length > 0 }
+            guard !segments.isEmpty else {
+                NSSound.beep()
+                return
+            }
+            applyHighlightToggle(to: segments)
+            return
+        }
+        highlightPreviewSelection()
+    }
+
+    // Maps the preview selection to markdown source ranges block by block, so
+    // selections spanning styled text, joined lines, or multiple paragraphs all
+    // work. Each overlapped block becomes its own highlight segment (inline ==
+    // markers cannot cross block boundaries).
+    private func highlightPreviewSelection() {
+        let previewText = previewTextView.string as NSString
+        let selection = trimmedRange(previewTextView.selectedRange(), in: previewText)
+        guard selection.length > 0 else {
+            NSSound.beep()
+            return
+        }
+
+        let source = editorTextView.string as NSString
+        var segments: [NSRange] = []
+        for block in blocks {
+            let overlap = NSIntersectionRange(block.previewRange, selection)
+            guard overlap.length > 0 else { continue }
+            guard NSMaxRange(block.previewRange) <= previewText.length, NSMaxRange(block.sourceRange) <= source.length else { continue }
+
+            let renderedBlock = previewText.substring(with: block.previewRange)
+            let sourceBlock = source.substring(with: block.sourceRange)
+            guard let mapped = MarkdownRenderer.mapRenderedRangeToSource(
+                rendered: renderedBlock,
+                source: sourceBlock,
+                start: overlap.location - block.previewRange.location,
+                end: overlap.location - block.previewRange.location + overlap.length
+            ) else { continue }
+
+            var segment = NSRange(location: block.sourceRange.location + mapped.start, length: mapped.end - mapped.start)
+            segment = extendOverInlineMarkup(trimmedRange(segment, in: source), in: source)
+            if segment.length > 0 {
+                segments.append(segment)
+            }
+        }
+        guard !segments.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        applyHighlightToggle(to: segments)
+    }
+
+    private func applyHighlightToggle(to segments: [NSRange]) {
+        for segment in segments.sorted(by: { $0.location > $1.location }) {
+            toggleHighlight(around: segment)
+        }
+    }
+
+    private func toggleHighlight(around range: NSRange) {
+        let source = editorTextView.string as NSString
+        let text = source.substring(with: range)
+
+        if range.location >= 2, NSMaxRange(range) + 2 <= source.length,
+           source.substring(with: NSRange(location: range.location - 2, length: 2)) == "==",
+           source.substring(with: NSRange(location: NSMaxRange(range), length: 2)) == "==" {
+            replaceEditorText(in: NSRange(location: range.location - 2, length: range.length + 4), with: text)
+            return
+        }
+
+        let closeTag = "</mark>"
+        if source.length >= NSMaxRange(range) + closeTag.count,
+           source.substring(with: NSRange(location: NSMaxRange(range), length: closeTag.count)) == closeTag,
+           let openTag = markOpenTagRange(endingAt: range.location, in: source) {
+            let full = NSRange(location: openTag.location, length: NSMaxRange(range) + closeTag.count - openTag.location)
+            replaceEditorText(in: full, with: text)
+            return
+        }
+
+        let pen = MarkerPen.pen(named: settings.markerPenName)
+        let wrapped = pen.isDefault
+            ? "==\(text)=="
+            : "<mark style=\"background:\(pen.hexString)\">\(text)</mark>"
+        replaceEditorText(in: range, with: wrapped)
+    }
+
+    private func markOpenTagRange(endingAt location: Int, in source: NSString) -> NSRange? {
+        guard location > 0, source.character(at: location - 1) == UInt16(UInt8(ascii: ">")) else { return nil }
+        let openStart = source.range(of: "<mark", options: .backwards, range: NSRange(location: 0, length: location))
+        guard openStart.location != NSNotFound else { return nil }
+        let tag = source.substring(with: NSRange(location: openStart.location, length: location - openStart.location))
+        // The tag must be a single <mark ...> with no other angle brackets inside.
+        guard !tag.dropFirst().dropLast().contains(">"), !tag.dropFirst().contains("<") else { return nil }
+        return NSRange(location: openStart.location, length: location - openStart.location)
+    }
+
+    // Extends a source range outward over inline markup characters so a wrap
+    // never splits a delimiter pair (e.g. selecting "Goal:" inside "**Goal:**").
+    private func extendOverInlineMarkup(_ range: NSRange, in source: NSString) -> NSRange {
+        let markup = Set("*_~`".utf16)
+        var start = range.location
+        var end = NSMaxRange(range)
+        while start > 0, markup.contains(source.character(at: start - 1)) {
+            start -= 1
+        }
+        while end < source.length, markup.contains(source.character(at: end)) {
+            end += 1
+        }
+        return NSRange(location: start, length: end - start)
+    }
+
+    // Splits an editor selection into highlightable segments: blank lines break
+    // segments, and list/quote/heading lines become per-line segments starting
+    // after their block prefix.
+    private func paragraphSegments(in range: NSRange, of text: NSString) -> [NSRange] {
+        guard range.length > 0 else { return [] }
+        var segments: [NSRange] = []
+        var currentStart: Int?
+        var currentEnd = 0
+        let selectionEnd = NSMaxRange(range)
+        var location = range.location
+
+        func flush() {
+            if let start = currentStart, currentEnd > start {
+                segments.append(NSRange(location: start, length: currentEnd - start))
+            }
+            currentStart = nil
+        }
+
+        while location < selectionEnd {
+            var lineStart = 0
+            var lineEnd = 0
+            var contentsEnd = 0
+            text.getLineStart(&lineStart, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+
+            let lineText = text.substring(with: NSRange(location: lineStart, length: contentsEnd - lineStart))
+            let trimmedLine = lineText.trimmingCharacters(in: .whitespaces)
+            let segmentStart = max(lineStart, range.location)
+            let segmentEnd = min(contentsEnd, selectionEnd)
+
+            if trimmedLine.isEmpty {
+                flush()
+            } else if let prefixLength = blockPrefixLength(of: lineText) {
+                flush()
+                let start = max(segmentStart, lineStart + prefixLength)
+                if segmentEnd > start {
+                    segments.append(NSRange(location: start, length: segmentEnd - start))
+                }
+            } else {
+                if currentStart == nil {
+                    currentStart = segmentStart
+                }
+                currentEnd = segmentEnd
+            }
+
+            guard lineEnd > location else { break }
+            location = lineEnd
+        }
+        flush()
+        return segments
+    }
+
+    // Length of a leading list/quote/heading marker (in UTF-16 units), or nil
+    // for a plain paragraph line.
+    private func blockPrefixLength(of line: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: "^\\s*(?:[-*+]\\s+(?:\\[[ xX]\\]\\s+)?|\\d+[.)]\\s+|>\\s*|#{1,6}\\s+)"),
+              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              match.range.length > 0 else {
+            return nil
+        }
+        return match.range.length
+    }
+
+    private func replaceEditorText(in range: NSRange, with replacement: String) {
+        guard editorTextView.shouldChangeText(in: range, replacementString: replacement) else { return }
+        editorTextView.textStorage?.replaceCharacters(in: range, with: replacement)
+        editorTextView.didChangeText()
+    }
+
+    private func trimmedRange(_ range: NSRange, in text: NSString) -> NSRange {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        var start = range.location
+        var end = range.location + range.length
+        guard start >= 0, end <= text.length else { return NSRange(location: 0, length: 0) }
+        while start < end, let scalar = Unicode.Scalar(text.character(at: start)), whitespace.contains(scalar) {
+            start += 1
+        }
+        while end > start, let scalar = Unicode.Scalar(text.character(at: end - 1)), whitespace.contains(scalar) {
+            end -= 1
+        }
+        return NSRange(location: start, length: end - start)
+    }
+
+    @objc private func outlineRowClicked(_ sender: Any?) {
+        let row = outlineTableView.clickedRow >= 0 ? outlineTableView.clickedRow : outlineTableView.selectedRow
+        guard row >= 0, row < headings.count else { return }
+        scroll(to: headings[row])
+    }
+
+    // Jumps to the first heading whose title matches (case-insensitive, prefix
+    // or substring). Retries briefly because the initial render is async.
+    func jumpToHeading(named name: String, attempt: Int = 0) {
+        let query = name.lowercased()
+        let match = headings.first { $0.title.lowercased().hasPrefix(query) }
+            ?? headings.first { $0.title.lowercased().contains(query) }
+        if let match {
+            scroll(to: match)
+            return
+        }
+        guard attempt < 5 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.jumpToHeading(named: name, attempt: attempt + 1)
+        }
+    }
+
+    private func scroll(to heading: OutlineHeading) {
+        if settings.mode != .editor {
+            scrollTextView(previewTextView, in: previewScrollView, toCharacterLocation: heading.previewRange.location)
+        }
+        if settings.mode != .reader {
+            let location = min(heading.sourceLocation, (editorTextView.string as NSString).length)
+            editorTextView.setSelectedRange(NSRange(location: location, length: 0))
+            scrollTextView(editorTextView, in: editorScrollView, toCharacterLocation: location)
+        }
+    }
+
+    private func scrollTextView(_ textView: NSTextView, in scrollView: NSScrollView, toCharacterLocation location: Int) {
+        guard let layoutManager = textView.layoutManager, let container = textView.textContainer else { return }
+        let length = (textView.string as NSString).length
+        let safeLocation = max(0, min(location, max(0, length - 1)))
+        let glyphRange = layoutManager.glyphRange(forCharacterRange: NSRange(location: safeLocation, length: 1), actualCharacterRange: nil)
+        layoutManager.ensureLayout(for: container)
+        var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: container)
+        rect.origin.y += textView.textContainerInset.height
+        let target = NSPoint(x: 0, y: max(0, rect.minY - 14))
+        scrollView.contentView.scroll(to: target)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    // MARK: - Outline table
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        headings.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row < headings.count else { return nil }
+        let heading = headings[row]
+
+        let cell = NSTableCellView()
+        let field = NSTextField(labelWithString: heading.title)
+        field.lineBreakMode = .byTruncatingTail
+        field.font = .systemFont(ofSize: heading.level <= 2 ? 12.5 : 12, weight: heading.level <= 2 ? .semibold : .regular)
+        field.textColor = heading.level <= 2 ? palette.foreground : palette.secondary
+        field.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(field)
+        NSLayoutConstraint.activate([
+            field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: CGFloat(12 + (heading.level - 1) * 13)),
+            field.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
+            field.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+        ])
+        return cell
     }
 
     private func setMode(_ mode: ReadingMode) {
         settings.mode = mode
         applySettings(renderImmediately: false)
+        focusActivePane()
     }
 
-    @objc private func modeChanged(_ sender: NSSegmentedControl) {
-        setMode(ReadingMode(rawValue: sender.selectedSegment) ?? .reader)
+    private func focusActivePane() {
+        switch settings.mode {
+        case .reader:
+            window?.makeFirstResponder(previewTextView)
+        case .editor, .split:
+            window?.makeFirstResponder(editorTextView)
+        }
     }
 
     @objc private func fontChanged(_ sender: NSSegmentedControl) {
@@ -363,12 +1015,14 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         return field
     }
 
-    private func spacer(width: CGFloat) -> NSView {
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 1))
-        view.setContentHuggingPriority(.required, for: .horizontal)
-        view.widthAnchor.constraint(equalToConstant: width).isActive = true
-        return view
-    }
+}
+
+extension NSToolbarItem.Identifier {
+    static let outline = NSToolbarItem.Identifier("outline")
+    static let viewMode = NSToolbarItem.Identifier("viewMode")
+    static let highlighter = NSToolbarItem.Identifier("highlighter")
+    static let find = NSToolbarItem.Identifier("find")
+    static let appearance = NSToolbarItem.Identifier("appearance")
 }
 
 private final class MarkdownRootView: NSView {}
@@ -393,5 +1047,56 @@ private final class SeparatorView: NSView {
 private final class ClickThroughSegmentedControl: NSSegmentedControl {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+}
+
+final class MarkerTextView: NSTextView {
+    var onMouseSelection: (() -> Void)?
+    var onTaskClick: ((Int) -> Bool)?
+    var highlighterCursor: NSCursor? {
+        didSet {
+            window?.invalidateCursorRects(for: self)
+            if highlighterCursor == nil {
+                NSCursor.iBeam.set()
+            }
+        }
+    }
+
+    // super.mouseDown runs the drag-selection tracking loop, so by the time it
+    // returns the selection is final.
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 1, let onTaskClick, let storage = textStorage, storage.length > 0,
+           let layoutManager, let textContainer {
+            var point = convert(event.locationInWindow, from: nil)
+            point.x -= textContainerInset.width
+            point.y -= textContainerInset.height
+            var fraction: CGFloat = 0
+            let index = layoutManager.characterIndex(for: point, in: textContainer, fractionOfDistanceBetweenInsertionPoints: &fraction)
+            if index < storage.length,
+               let sourceLocation = storage.attribute(.mdlightTaskToggle, at: index, effectiveRange: nil) as? Int,
+               onTaskClick(sourceLocation) {
+                return
+            }
+        }
+        super.mouseDown(with: event)
+        if selectedRange().length > 0 {
+            onMouseSelection?()
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if let highlighterCursor {
+            highlighterCursor.set()
+            return
+        }
+        super.mouseMoved(with: event)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if let highlighterCursor {
+            highlighterCursor.set()
+            return
+        }
+        super.cursorUpdate(with: event)
     }
 }

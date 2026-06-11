@@ -14,6 +14,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme == "mdlight" {
+            handleDeepLink(url)
+        }
+    }
+
+    // mdlight://open?file=/path/to/doc.md&heading=Section%20Name
+    private func handleDeepLink(_ url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let filePath = components.queryItems?.first(where: { $0.name == "file" })?.value, !filePath.isEmpty else {
+            return
+        }
+        let heading = components.queryItems?.first(where: { $0.name == "heading" })?.value
+        let fileURL = URL(fileURLWithPath: (filePath as NSString).expandingTildeInPath)
+
+        NSDocumentController.shared.openDocument(withContentsOf: fileURL, display: true) { document, _, error in
+            if let error {
+                NSAlert(error: error).runModal()
+                return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            document?.windowControllers.first?.window?.makeKeyAndOrderFront(nil)
+            if let heading, !heading.isEmpty,
+               let controller = document?.windowControllers.first as? MarkdownWindowController {
+                controller.jumpToHeading(named: heading)
+            }
+        }
+    }
+
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
         let url = URL(fileURLWithPath: filename)
         NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, error in
@@ -43,6 +72,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
         true
+    }
+
+    @objc func toggleOutline(_ sender: Any?) {
+        activeMarkdownWindowController()?.toggleOutline()
+    }
+
+    @objc func toggleHighlighterMode(_ sender: Any?) {
+        activeMarkdownWindowController()?.toggleHighlighterMode()
+    }
+
+    @objc func toggleStats(_ sender: Any?) {
+        activeMarkdownWindowController()?.toggleStats()
     }
 
     @objc func selectReaderMode(_ sender: Any?) {
@@ -127,13 +168,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+enum RecentDocumentsStore {
+    private static let key = "recentDocumentPaths"
+    private static let limit = 10
+
+    static func note(_ url: URL) {
+        var paths = UserDefaults.standard.stringArray(forKey: key) ?? []
+        paths.removeAll { $0 == url.path }
+        paths.insert(url.path, at: 0)
+        UserDefaults.standard.set(Array(paths.prefix(limit)), forKey: key)
+    }
+
+    static func urls() -> [URL] {
+        let paths = UserDefaults.standard.stringArray(forKey: key) ?? []
+        return paths.filter { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+}
+
 final class RecentDocumentsMenuDelegate: NSObject, NSMenuDelegate {
     // NSMenu.delegate is weak; the shared instance keeps it alive.
     static let shared = RecentDocumentsMenuDelegate()
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let urls = NSDocumentController.shared.recentDocumentURLs
+
+        // NSDocumentController only hydrates persisted recents through its own
+        // nib-wired menu, so its list starts empty each launch. Merge the live
+        // session list with our own persisted store.
+        var urls = NSDocumentController.shared.recentDocumentURLs
+        for stored in RecentDocumentsStore.urls() where !urls.contains(stored) {
+            urls.append(stored)
+        }
+        urls = Array(urls.prefix(10))
 
         for url in urls {
             let item = NSMenuItem(title: url.lastPathComponent, action: #selector(openRecentDocument(_:)), keyEquivalent: "")
@@ -172,6 +242,7 @@ final class RecentDocumentsMenuDelegate: NSObject, NSMenuDelegate {
 
     @objc private func clearRecentDocuments(_ sender: Any?) {
         NSDocumentController.shared.clearRecentDocuments(sender)
+        RecentDocumentsStore.clear()
     }
 }
 
@@ -233,6 +304,9 @@ private enum MainMenuBuilder {
 
         menu.addItem(menuItem("Revert to Saved", "r", Selector(("revertToSaved:")), nil))
         menu.addItem(.separator())
+        menu.addItem(menuItem("Export as PDF...", "", #selector(MarkdownDocument.exportAsPDF(_:)), nil))
+        menu.addItem(menuItem("Print...", "p", #selector(NSDocument.printDocument(_:)), nil))
+        menu.addItem(.separator())
         menu.addItem(menuItem("Close", "w", #selector(NSWindow.performClose(_:)), nil))
 
         item.submenu = menu
@@ -254,8 +328,31 @@ private enum MainMenuBuilder {
         menu.addItem(menuItem("Copy", "c", #selector(NSText.copy(_:)), nil))
         menu.addItem(menuItem("Paste", "v", #selector(NSText.paste(_:)), nil))
         menu.addItem(menuItem("Select All", "a", #selector(NSText.selectAll(_:)), nil))
+        menu.addItem(.separator())
+
+        let highlight = menuItem("Highlight Selection", "h", #selector(MarkdownWindowController.highlightSelection(_:)), nil)
+        highlight.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(highlight)
+        menu.addItem(.separator())
+
+        let findMenu = NSMenu(title: "Find")
+        findMenu.addItem(findItem("Find...", "f", .showFindInterface))
+        findMenu.addItem(findItem("Find and Replace...", "f", .showReplaceInterface, modifiers: [.command, .option]))
+        findMenu.addItem(findItem("Find Next", "g", .nextMatch))
+        findMenu.addItem(findItem("Find Previous", "G", .previousMatch, modifiers: [.command, .shift]))
+        findMenu.addItem(findItem("Use Selection for Find", "e", .setSearchString))
+        let findMenuItem = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+        findMenuItem.submenu = findMenu
+        menu.addItem(findMenuItem)
 
         item.submenu = menu
+        return item
+    }
+
+    private static func findItem(_ title: String, _ key: String, _ action: NSTextFinder.Action, modifiers: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(NSResponder.performTextFinderAction(_:)), keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers
+        item.tag = action.rawValue
         return item
     }
 
@@ -268,6 +365,13 @@ private enum MainMenuBuilder {
         menu.addItem(menuItem("Reader Mode", "1", #selector(AppDelegate.selectReaderMode(_:)), target))
         menu.addItem(menuItem("Editor Mode", "2", #selector(AppDelegate.selectEditorMode(_:)), target))
         menu.addItem(menuItem("Split Mode", "3", #selector(AppDelegate.selectSplitMode(_:)), target))
+        menu.addItem(.separator())
+        menu.addItem(menuItem("Toggle Outline", "0", #selector(AppDelegate.toggleOutline(_:)), target))
+
+        let highlighterMode = menuItem("Highlighter Mode", "h", #selector(AppDelegate.toggleHighlighterMode(_:)), target)
+        highlighterMode.keyEquivalentModifierMask = [.command, .option]
+        menu.addItem(highlighterMode)
+        menu.addItem(menuItem("Toggle Statistics", "", #selector(AppDelegate.toggleStats(_:)), target))
         menu.addItem(.separator())
 
         menu.addItem(submenuItem("Font", [
