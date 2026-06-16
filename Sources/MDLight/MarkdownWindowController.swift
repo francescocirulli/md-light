@@ -12,7 +12,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     private let rootView = MarkdownRootView()
     private let contentHost = PaneHostView()
     private let editorScrollView = NSScrollView()
-    private let editorTextView = NSTextView()
+    private let editorTextView = FindTrackingTextView()
     private let previewScrollView = NSScrollView()
     private let previewTextView = MarkerTextView()
     private(set) var highlighterMode = false
@@ -20,6 +20,16 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     private let outlineScrollView = NSScrollView()
     private let outlineTableView = NSTableView()
     private let outlineDividerView = SeparatorView()
+    private let findStatusField = PassThroughTextField(frame: .zero)
+    private let findMarkerView = FindOverviewMarkerView()
+    private var findUpdateWorkItem: DispatchWorkItem?
+    private var findRefreshTimer: Timer?
+    private var findNavigationTargets: [ObjectIdentifier: FindNavigationTarget] = [:]
+    private var findSearchFieldTargets: [ObjectIdentifier: FindNavigationTarget] = [:]
+    private var trackedFindContextID: ObjectIdentifier?
+    private var trackedFindQuery: String?
+    private var trackedFindSelection = NSRange(location: NSNotFound, length: 0)
+    private var trackedFindIndex: Int?
 
     private lazy var viewModeGroup = NSToolbarItemGroup(
         itemIdentifier: .viewMode,
@@ -122,6 +132,11 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         guard !isApplyingDocumentText else { return }
         markdownDocument?.replaceTextFromEditor(editorTextView.string)
         scheduleRender()
+        scheduleFindOverviewUpdate()
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        scheduleFindOverviewUpdate()
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
@@ -140,6 +155,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     func windowDidResize(_ notification: Notification) {
         refreshLayout()
+        scheduleFindOverviewUpdate()
     }
 
     @objc func selectReaderMode(_ sender: Any?) {
@@ -181,6 +197,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         setupEditor()
         setupPreview()
         setupOutline()
+        setupFindOverview()
 
         contentHost.editorView = editorScrollView
         contentHost.previewView = previewScrollView
@@ -190,8 +207,16 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         contentHost.addSubview(dividerView)
         contentHost.addSubview(editorScrollView)
         contentHost.addSubview(previewScrollView)
+        contentHost.addSubview(findMarkerView)
 
         rootView.addSubview(contentHost)
+        rootView.addSubview(findStatusField)
+    }
+
+    deinit {
+        findUpdateWorkItem?.cancel()
+        findRefreshTimer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
 
     private func setupOutline() {
@@ -361,6 +386,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         let proxy = NSMenuItem()
         proxy.tag = NSTextFinder.Action.showFindInterface.rawValue
         activeTextView.performTextFinderAction(proxy)
+        scheduleFindOverviewUpdate()
     }
 
     @objc private func appearanceClicked(_ sender: NSButton) {
@@ -373,6 +399,27 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     private var activeTextView: NSTextView {
         settings.mode == .reader ? previewTextView : editorTextView
+    }
+
+    private var activeFindContext: (textView: NSTextView, scrollView: NSScrollView) {
+        if editorScrollView.isFindBarVisible {
+            return (editorTextView, editorScrollView)
+        }
+        if previewScrollView.isFindBarVisible {
+            return (previewTextView, previewScrollView)
+        }
+        if window?.firstResponder === previewTextView {
+            return (previewTextView, previewScrollView)
+        }
+        if window?.firstResponder === editorTextView {
+            return (editorTextView, editorScrollView)
+        }
+        switch settings.mode {
+        case .reader:
+            return (previewTextView, previewScrollView)
+        case .editor, .split:
+            return (editorTextView, editorScrollView)
+        }
     }
 
     private func setupEditor() {
@@ -396,6 +443,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         editorTextView.usesFindBar = true
         editorTextView.isIncrementalSearchingEnabled = true
         editorTextView.delegate = self
+        editorTextView.onFindAction = { [weak self] action in
+            self?.noteFindAction(action)
+        }
 
         editorScrollView.documentView = editorTextView
     }
@@ -419,6 +469,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         previewTextView.usesFindBar = true
         previewTextView.isIncrementalSearchingEnabled = true
         previewTextView.delegate = self
+        previewTextView.onFindAction = { [weak self] action in
+            self?.noteFindAction(action)
+        }
         previewTextView.onMouseSelection = { [weak self] in
             guard let self, self.highlighterMode else { return }
             self.highlightPreviewSelection()
@@ -428,6 +481,391 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         }
 
         previewScrollView.documentView = previewTextView
+    }
+
+    private func setupFindOverview() {
+        findStatusField.isEditable = false
+        findStatusField.isSelectable = false
+        findStatusField.isBordered = false
+        findStatusField.isBezeled = false
+        findStatusField.drawsBackground = true
+        findStatusField.backgroundColor = .controlBackgroundColor
+        findStatusField.textColor = .secondaryLabelColor
+        findStatusField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        findStatusField.alignment = .center
+        findStatusField.lineBreakMode = .byClipping
+        findStatusField.wantsLayer = true
+        findStatusField.layer?.cornerRadius = 4
+        findStatusField.layer?.masksToBounds = true
+        findStatusField.setAccessibilityLabel("Find match position")
+        findStatusField.isHidden = true
+
+        findMarkerView.isHidden = true
+        findMarkerView.setAccessibilityLabel("Find result positions")
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(findControlTextChanged(_:)),
+            name: NSControl.textDidChangeNotification,
+            object: nil
+        )
+
+        findRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.shouldRefreshFindOverviewContinuously else { return }
+            self.updateFindOverview()
+        }
+    }
+
+    private var shouldRefreshFindOverviewContinuously: Bool {
+        editorScrollView.isFindBarVisible || previewScrollView.isFindBarVisible || !findStatusField.isHidden
+    }
+
+    private func wireFindNavigationControls() {
+        if let findBarView = editorScrollView.findBarView {
+            wireFindNavigationControls(in: findBarView)
+        }
+        if let findBarView = previewScrollView.findBarView {
+            wireFindNavigationControls(in: findBarView)
+        }
+    }
+
+    private func wireFindNavigationControls(in view: NSView) {
+        if let control = view as? NSSegmentedControl, isFindNavigationControl(control) {
+            let id = ObjectIdentifier(control)
+            if findNavigationTargets[id] == nil {
+                findNavigationTargets[id] = FindNavigationTarget(target: control.target, action: control.action)
+                control.target = self
+                control.action = #selector(findNavigationSegmentClicked(_:))
+            }
+        }
+        if let searchField = view as? NSSearchField {
+            let id = ObjectIdentifier(searchField)
+            if findSearchFieldTargets[id] == nil {
+                findSearchFieldTargets[id] = FindNavigationTarget(target: searchField.target, action: searchField.action)
+                searchField.target = self
+                searchField.action = #selector(findSearchFieldSubmitted(_:))
+            }
+        }
+        for subview in view.subviews {
+            wireFindNavigationControls(in: subview)
+        }
+    }
+
+    private func isFindNavigationControl(_ control: NSSegmentedControl) -> Bool {
+        guard control.segmentCount == 2 else { return false }
+        let tags = (0..<control.segmentCount).map { control.tag(forSegment: $0) }
+        return tags.contains(NSTextFinder.Action.nextMatch.rawValue)
+            && tags.contains(NSTextFinder.Action.previousMatch.rawValue)
+    }
+
+    @objc private func findNavigationSegmentClicked(_ sender: NSSegmentedControl) {
+        let segment = clickedSegment(in: sender)
+        let tag = segment >= 0 ? sender.tag(forSegment: segment) : sender.tag
+        let action = NSTextFinder.Action(rawValue: tag)
+
+        if let original = findNavigationTargets[ObjectIdentifier(sender)], let target = original.target, let selector = original.action {
+            NSApp.sendAction(selector, to: target, from: sender)
+        }
+
+        if let action {
+            noteFindAction(action)
+        } else {
+            scheduleFindOverviewUpdate()
+        }
+    }
+
+    private func clickedSegment(in control: NSSegmentedControl) -> Int {
+        if control.selectedSegment >= 0 {
+            return control.selectedSegment
+        }
+        guard let window = control.window else { return -1 }
+        let point = control.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        var x: CGFloat = 0
+        for index in 0..<control.segmentCount {
+            let segmentWidth = control.width(forSegment: index) > 0
+                ? control.width(forSegment: index)
+                : control.bounds.width / CGFloat(max(1, control.segmentCount))
+            let nextX = x + segmentWidth
+            if point.x >= x && point.x <= nextX {
+                return index
+            }
+            x = nextX
+        }
+        return -1
+    }
+
+    @objc private func findSearchFieldSubmitted(_ sender: NSSearchField) {
+        let previousQuery = trackedFindQuery
+        if let original = findSearchFieldTargets[ObjectIdentifier(sender)], let target = original.target, let selector = original.action {
+            NSApp.sendAction(selector, to: target, from: sender)
+        }
+
+        if previousQuery == sender.stringValue {
+            noteFindAction(.nextMatch)
+        } else {
+            resetTrackedFindIndex()
+            scheduleFindOverviewUpdate()
+        }
+    }
+
+    private func noteFindAction(_ action: NSTextFinder.Action) {
+        switch action {
+        case .nextMatch:
+            advanceTrackedFindIndex(by: 1)
+        case .previousMatch:
+            advanceTrackedFindIndex(by: -1)
+        default:
+            break
+        }
+        scheduleFindOverviewUpdate()
+    }
+
+    private func advanceTrackedFindIndex(by delta: Int) {
+        let context = activeFindContext
+        guard let query = currentFindQuery(for: context.scrollView), !query.isEmpty else { return }
+        let matches = findMatches(for: query, in: context.textView.string as NSString)
+        guard !matches.isEmpty else { return }
+
+        let contextID = ObjectIdentifier(context.textView)
+        let sameSearch = trackedFindContextID == contextID && trackedFindQuery == query
+        let baseIndex: Int
+        if sameSearch, let trackedFindIndex {
+            baseIndex = trackedFindIndex
+        } else {
+            baseIndex = currentFindMatchIndex(in: matches, selection: context.textView.selectedRange()) ?? 0
+        }
+
+        trackedFindContextID = contextID
+        trackedFindQuery = query
+        trackedFindSelection = context.textView.selectedRange()
+        trackedFindIndex = (baseIndex + delta + matches.count) % matches.count
+    }
+
+    @objc private func findControlTextChanged(_ notification: Notification) {
+        guard let view = notification.object as? NSView, view.window === window else { return }
+        guard isFindBarSubview(view) else { return }
+        resetTrackedFindIndex()
+        scheduleFindOverviewUpdate()
+    }
+
+    private func isFindBarSubview(_ view: NSView) -> Bool {
+        if let findBarView = editorScrollView.findBarView, view.isDescendant(of: findBarView) {
+            return true
+        }
+        if let findBarView = previewScrollView.findBarView, view.isDescendant(of: findBarView) {
+            return true
+        }
+        return false
+    }
+
+    private func scheduleFindOverviewUpdate() {
+        findUpdateWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.updateFindOverview()
+        }
+        findUpdateWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: item)
+    }
+
+    private func updateFindOverview() {
+        wireFindNavigationControls()
+        let context = activeFindContext
+        let selection = context.textView.selectedRange()
+        if !context.scrollView.isFindBarVisible && selection.length == 0 {
+            hideFindOverview()
+            return
+        }
+        guard !context.scrollView.isHidden, let query = currentFindQuery(for: context.scrollView), !query.isEmpty else {
+            hideFindOverview()
+            return
+        }
+
+        let text = context.textView.string as NSString
+        let matches = findMatches(for: query, in: text)
+        if !context.scrollView.isFindBarVisible && !selectionIntersectsFindMatch(selection, matches: matches) {
+            hideFindOverview()
+            return
+        }
+        let currentIndex = trackedOrSelectedFindIndex(
+            matches: matches,
+            selection: selection,
+            query: query,
+            textView: context.textView
+        )
+        if !context.scrollView.isFindBarVisible && currentIndex == nil {
+            hideFindOverview()
+            return
+        }
+
+        findStatusField.stringValue = matches.isEmpty
+            ? "0 of 0"
+            : "\((currentIndex ?? 0) + 1) of \(matches.count)"
+        positionFindStatusField(for: context.scrollView)
+        findStatusField.isHidden = false
+
+        findMarkerView.markerFractions = markerFractions(for: matches, in: context.textView)
+        findMarkerView.currentIndex = currentIndex
+        positionFindMarkerView(for: context.scrollView)
+        findMarkerView.isHidden = matches.isEmpty
+    }
+
+    private func resetTrackedFindIndex() {
+        trackedFindContextID = nil
+        trackedFindQuery = nil
+        trackedFindSelection = NSRange(location: NSNotFound, length: 0)
+        trackedFindIndex = nil
+    }
+
+    private func hideFindOverview() {
+        findStatusField.isHidden = true
+        findMarkerView.isHidden = true
+    }
+
+    private func currentFindQuery(for scrollView: NSScrollView) -> String? {
+        if scrollView.isFindBarVisible, let findBarView = scrollView.findBarView {
+            if let searchField = firstSearchField(in: findBarView) {
+                return searchField.stringValue
+            }
+            if let textField = firstTextField(in: findBarView) {
+                return textField.stringValue
+            }
+            return nil
+        }
+        return NSPasteboard(name: .find).string(forType: .string)
+    }
+
+    private func firstSearchField(in view: NSView) -> NSSearchField? {
+        if let field = view as? NSSearchField {
+            return field
+        }
+        for subview in view.subviews {
+            if let field = firstSearchField(in: subview) {
+                return field
+            }
+        }
+        return nil
+    }
+
+    private func firstTextField(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField {
+            return field
+        }
+        for subview in view.subviews {
+            if let field = firstTextField(in: subview) {
+                return field
+            }
+        }
+        return nil
+    }
+
+    private func findMatches(for query: String, in text: NSString) -> [NSRange] {
+        guard !query.isEmpty, text.length > 0 else { return [] }
+        var matches: [NSRange] = []
+        var searchLocation = 0
+        let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+
+        while searchLocation < text.length {
+            let range = NSRange(location: searchLocation, length: text.length - searchLocation)
+            let match = text.range(of: query, options: options, range: range)
+            guard match.location != NSNotFound, match.length > 0 else { break }
+            matches.append(match)
+            searchLocation = match.location + match.length
+        }
+        return matches
+    }
+
+    private func currentFindMatchIndex(in matches: [NSRange], selection: NSRange) -> Int? {
+        guard !matches.isEmpty else { return nil }
+        if let exact = matches.firstIndex(where: { NSEqualRanges($0, selection) }) {
+            return exact
+        }
+        if selection.length > 0, let overlapping = matches.firstIndex(where: { NSIntersectionRange($0, selection).length > 0 }) {
+            return overlapping
+        }
+        if let next = matches.firstIndex(where: { $0.location >= selection.location }) {
+            return next
+        }
+        return matches.count - 1
+    }
+
+    private func trackedOrSelectedFindIndex(matches: [NSRange], selection: NSRange, query: String, textView: NSTextView) -> Int? {
+        guard !matches.isEmpty else { return nil }
+
+        let contextID = ObjectIdentifier(textView)
+        let sameSearch = trackedFindContextID == contextID && trackedFindQuery == query
+        let selectedIndex = currentFindMatchIndex(in: matches, selection: selection)
+
+        if !sameSearch {
+            trackedFindContextID = contextID
+            trackedFindQuery = query
+            trackedFindSelection = selection
+            trackedFindIndex = selectedIndex ?? 0
+            return trackedFindIndex
+        }
+
+        if !NSEqualRanges(selection, trackedFindSelection), let selectedIndex {
+            trackedFindSelection = selection
+            trackedFindIndex = selectedIndex
+            return selectedIndex
+        }
+
+        if let trackedFindIndex {
+            let clamped = min(max(0, trackedFindIndex), matches.count - 1)
+            self.trackedFindIndex = clamped
+            return clamped
+        }
+
+        trackedFindSelection = selection
+        trackedFindIndex = selectedIndex ?? 0
+        return trackedFindIndex
+    }
+
+    private func selectionIntersectsFindMatch(_ selection: NSRange, matches: [NSRange]) -> Bool {
+        guard selection.length > 0 else { return false }
+        return matches.contains { NSEqualRanges($0, selection) || NSIntersectionRange($0, selection).length > 0 }
+    }
+
+    private func markerFractions(for matches: [NSRange], in textView: NSTextView) -> [CGFloat] {
+        guard let layoutManager = textView.layoutManager, let container = textView.textContainer else { return [] }
+        layoutManager.ensureLayout(for: container)
+        let usedRect = layoutManager.usedRect(for: container)
+        let documentHeight = max(1, textView.bounds.height, usedRect.maxY + textView.textContainerInset.height * 2)
+
+        return matches.map { match in
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: match, actualCharacterRange: nil)
+            let rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: container)
+            let centerY = rect.midY + textView.textContainerInset.height
+            let topBasedY = textView.isFlipped ? centerY : documentHeight - centerY
+            return min(1, max(0, topBasedY / documentHeight))
+        }
+    }
+
+    private func positionFindStatusField(for scrollView: NSScrollView) {
+        findStatusField.sizeToFit()
+        let width = max(68, ceil(findStatusField.intrinsicContentSize.width) + 16)
+        let height: CGFloat = 22
+        let rect: NSRect
+        if scrollView.isFindBarVisible, let findBarView = scrollView.findBarView {
+            let findBarRect = findBarView.convert(findBarView.bounds, to: rootView)
+            rect = NSRect(x: findBarRect.maxX - width - 56, y: findBarRect.midY - height / 2, width: width, height: height)
+        } else {
+            let scrollRect = scrollView.convert(scrollView.bounds, to: rootView)
+            rect = NSRect(x: scrollRect.maxX - width - 18, y: scrollRect.maxY - height - 10, width: width, height: height)
+        }
+        let x = min(max(rect.minX, rootView.bounds.minX + 8), rootView.bounds.maxX - width - 8)
+        findStatusField.frame = NSRect(x: x, y: rect.minY, width: width, height: height).integral
+    }
+
+    private func positionFindMarkerView(for scrollView: NSScrollView) {
+        let scrollRect = scrollView.convert(scrollView.bounds, to: contentHost)
+        let width: CGFloat = 8
+        findMarkerView.frame = NSRect(
+            x: scrollRect.maxX - width - 3,
+            y: scrollRect.minY + 8,
+            width: width,
+            height: max(0, scrollRect.height - 16)
+        ).integral
     }
 
     private func applyDocumentText(_ text: String) {
@@ -476,6 +914,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         previewScrollView.reflectScrolledClipView(previewClip)
 
         flashChangedBlocks(previousBlockTexts: oldBlockTexts)
+        scheduleFindOverviewUpdate()
     }
 
     private func flashChangedBlocks(previousBlockTexts: Set<String>) {
@@ -602,6 +1041,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
         contentHost.layoutSubtreeIfNeeded()
         updatePreviewGeometry()
+        scheduleFindOverviewUpdate()
     }
 
     private func scheduleRender() {
@@ -622,6 +1062,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         blocks = result.blocks
         outlineTableView.reloadData()
         updateStatistics(result)
+        scheduleFindOverviewUpdate()
     }
 
     private func updateStatistics(_ result: MarkdownRenderResult) {
@@ -1050,7 +1491,77 @@ private final class ClickThroughSegmentedControl: NSSegmentedControl {
     }
 }
 
-final class MarkerTextView: NSTextView {
+private struct FindNavigationTarget {
+    let target: AnyObject?
+    let action: Selector?
+}
+
+private final class PassThroughTextField: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+private final class FindOverviewMarkerView: NSView {
+    var markerFractions: [CGFloat] = [] {
+        didSet { needsDisplay = true }
+    }
+
+    var currentIndex: Int? {
+        didSet { needsDisplay = true }
+    }
+
+    override var isFlipped: Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !markerFractions.isEmpty else { return }
+
+        NSColor.separatorColor.withAlphaComponent(0.45).setFill()
+        NSBezierPath(rect: NSRect(x: floor(bounds.midX), y: 0, width: 1, height: bounds.height)).fill()
+
+        let markerHeight: CGFloat = 4
+        for (index, fraction) in markerFractions.enumerated() {
+            let y = min(max(fraction * bounds.height - markerHeight / 2, 0), max(0, bounds.height - markerHeight))
+            let rect = NSRect(x: 1, y: y, width: max(2, bounds.width - 2), height: markerHeight)
+            let path = NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2)
+            if index == currentIndex {
+                NSColor.systemOrange.setFill()
+            } else {
+                NSColor.systemYellow.setFill()
+            }
+            path.fill()
+        }
+    }
+}
+
+class FindTrackingTextView: NSTextView {
+    var onFindAction: ((NSTextFinder.Action) -> Void)?
+
+    override func performTextFinderAction(_ sender: Any?) {
+        let tag: Int
+        if let item = sender as? NSMenuItem {
+            tag = item.tag
+        } else if let control = sender as? NSControl {
+            tag = control.tag
+        } else {
+            tag = 0
+        }
+
+        super.performTextFinderAction(sender)
+
+        if let action = NSTextFinder.Action(rawValue: tag) {
+            onFindAction?(action)
+        }
+    }
+}
+
+final class MarkerTextView: FindTrackingTextView {
     var onMouseSelection: (() -> Void)?
     var onTaskClick: ((Int) -> Bool)?
     var highlighterCursor: NSCursor? {
