@@ -98,7 +98,12 @@ enum MarkdownRenderer {
                     codeLines.append(candidate)
                     index += 1
                 }
-                appendCodeBlock(codeLines.joined(separator: "\n"), to: output, style: style, language: language)
+                let code = codeLines.joined(separator: "\n")
+                if language == "mermaid" {
+                    appendMermaidBlock(code, to: output, style: style, theme: settings.theme)
+                } else {
+                    appendCodeBlock(code, to: output, style: style, language: language)
+                }
                 index += 1
                 continue
             }
@@ -260,6 +265,58 @@ enum MarkdownRenderer {
             output.append(NSAttributedString(string: body, attributes: attributes))
         }
         appendNewline(to: output, style: style)
+    }
+
+    private static func appendMermaidBlock(_ source: String, to output: NSMutableAttributedString, style: Style, theme: ReaderTheme) {
+        switch MermaidRenderer.shared.image(for: source, theme: theme, palette: style.palette) {
+        case .ready(let rawImage):
+            let image = mermaidCardImage(rawImage, maxWidth: style.maxImageWidth, palette: style.palette)
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            attachment.bounds = NSRect(origin: .zero, size: image.size)
+
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.alignment = .center
+            paragraphStyle.paragraphSpacingBefore = 8
+            paragraphStyle.paragraphSpacing = 12
+            let attributed = NSMutableAttributedString(attachment: attachment)
+            attributed.addAttribute(.paragraphStyle, value: paragraphStyle, range: NSRange(location: 0, length: attributed.length))
+            output.append(attributed)
+            appendNewline(to: output, style: style)
+
+        case .loading:
+            let loadingStyle = paragraph(spacingBefore: 8, spacingAfter: 10)
+            appendRaw("Rendering Mermaid diagram…", to: output, font: style.italicFont, color: style.palette.secondary, paragraph: loadingStyle, background: style.palette.codeBackground)
+            appendNewline(to: output, style: style)
+
+        case .failed(let message):
+            let errorStyle = paragraph(spacingBefore: 8, spacingAfter: 4)
+            appendRaw("Mermaid diagram unavailable — \(message)", to: output, font: style.italicFont, color: style.palette.secondary, paragraph: errorStyle, background: style.palette.codeBackground)
+            appendNewline(to: output, style: style)
+            appendCodeBlock(source, to: output, style: style, language: "mermaid")
+        }
+    }
+
+    private static func mermaidCardImage(_ source: NSImage, maxWidth: CGFloat, palette: ReaderPalette) -> NSImage {
+        let horizontalPadding: CGFloat = 18
+        let verticalPadding: CGFloat = 16
+        let availableWidth = max(120, maxWidth - horizontalPadding * 2)
+        let scale = source.size.width > availableWidth ? availableWidth / source.size.width : 1
+        let diagramSize = NSSize(width: floor(source.size.width * scale), height: floor(source.size.height * scale))
+        let cardSize = NSSize(width: min(maxWidth, diagramSize.width + horizontalPadding * 2), height: diagramSize.height + verticalPadding * 2)
+
+        return NSImage(size: cardSize, flipped: false) { rect in
+            palette.codeBackground.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
+            let imageRect = NSRect(
+                x: floor((rect.width - diagramSize.width) / 2),
+                y: verticalPadding,
+                width: diagramSize.width,
+                height: diagramSize.height
+            )
+            source.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+            return true
+        }
     }
 
     private static func appendTable(_ lines: [String], to output: NSMutableAttributedString, style: Style) {

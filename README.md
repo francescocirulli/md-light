@@ -2,7 +2,7 @@
 
 MDLight is a small native macOS Markdown reader and editor.
 
-It is intentionally built with AppKit and `NSTextView`, without Electron, WebKit, npm packages, or runtime dependencies. The whole app is a handful of Swift files compiled with `swiftc`.
+It is intentionally built with AppKit and `NSTextView`, without Electron, npm packages, or external runtime dependencies. Standard Markdown stays native; Mermaid uses a bundled engine in an isolated WebKit renderer and returns images to the text view. The app is compiled directly with `swiftc`.
 
 ## Build
 
@@ -49,13 +49,14 @@ You can also do it from Finder:
 
 ### Markdown rendering
 
-Fast native rendering (no web view) for:
+Fast native rendering for:
 
 - Headings, paragraphs, horizontal rules, blockquotes.
 - Emphasis: `*italic*`, `**bold**`, `***bold italic***`, `~~strikethrough~~`, `==highlight==`, and `` `inline code` `` — including nesting.
 - Lists (bulleted, numbered, nested) and task lists (`- [ ]` / `- [x]` render as checkboxes).
 - **Real tables** with borders, a styled header row, and column alignment from the `:---:` separator row.
 - **Fenced code blocks with syntax highlighting** — a built-in, dependency-free tokenizer colors comments, strings, numbers, and keywords for Swift, JavaScript/TypeScript, Python, Go, Rust, C/C++, Java/Kotlin, JSON, shell, and YAML. Unknown languages render plain.
+- **Mermaid diagrams** — fenced `mermaid` blocks render locally as theme-aware diagrams. Flowcharts, sequence diagrams, state/class/ER diagrams, Gantt charts, mind maps, timelines, pie charts, and the other diagram types supported by the bundled Mermaid engine work offline; invalid diagrams fall back to a readable error and their source.
 - **Local images** — `![alt](path)` loads files relative to the document (absolute and `~` paths too), scaled to the line width and cached. Missing or remote images show an `[alt]` placeholder.
 - **Smart links** — relative links to other Markdown files open in MDLight (so a folder of docs becomes navigable); other local files open in their default app; web links open in the browser.
 - `<mark>` HTML tags, including `style="background:#RRGGBB"` colors.

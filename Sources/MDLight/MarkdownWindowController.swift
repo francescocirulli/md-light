@@ -97,6 +97,13 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         window.delegate = self
         setupInterface()
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(mermaidDiagramDidRender(_:)),
+            name: .mdlightMermaidDidRender,
+            object: nil
+        )
+
         let windowToolbar = NSToolbar(identifier: "MDLightToolbar")
         windowToolbar.delegate = self
         windowToolbar.displayMode = .iconOnly
@@ -1051,6 +1058,15 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         }
         renderWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: item)
+    }
+
+    @objc private func mermaidDiagramDidRender(_ notification: Notification) {
+        let clipView = previewScrollView.contentView
+        let origin = clipView.bounds.origin
+        renderPreview()
+        let documentHeight = previewScrollView.documentView?.frame.height ?? 0
+        clipView.scroll(to: NSPoint(x: origin.x, y: min(origin.y, max(0, documentHeight - clipView.bounds.height))))
+        previewScrollView.reflectScrolledClipView(clipView)
     }
 
     private func renderPreview() {

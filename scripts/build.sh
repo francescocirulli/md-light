@@ -16,13 +16,17 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+cp "$ROOT_DIR/Resources/mermaid.min.js" "$RESOURCES_DIR/mermaid.min.js"
+cp "$ROOT_DIR/Resources/Mermaid-LICENSE.txt" "$RESOURCES_DIR/Mermaid-LICENSE.txt"
 
 swiftc \
   -Osize \
   -whole-module-optimization \
+  -module-cache-path "$BUILD_DIR/ModuleCache" \
   -module-name "$APP_NAME" \
   -target "$TARGET" \
   -framework AppKit \
+  -framework WebKit \
   "$ROOT_DIR"/Sources/MDLight/*.swift \
   -o "$MACOS_DIR/$APP_NAME"
 
