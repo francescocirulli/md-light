@@ -1,6 +1,6 @@
 # MDLight
 
-MDLight is a small native macOS Markdown reader and editor.
+MDLight is a small native macOS Markdown, JSON, and JSON Lines reader and editor.
 
 It is intentionally built with AppKit and `NSTextView`, without Electron, npm packages, or external runtime dependencies. Standard Markdown stays native; Mermaid uses a bundled engine in an isolated WebKit renderer and returns images to the text view. The app is compiled directly with `swiftc`.
 
@@ -61,6 +61,12 @@ Fast native rendering for:
 - **Smart links** — relative links to other Markdown files open in MDLight (so a folder of docs becomes navigable); other local files open in their default app; web links open in the browser.
 - `<mark>` HTML tags, including `style="background:#RRGGBB"` colors.
 
+### JSON and JSON Lines
+
+- **JSON (`.json`)** — reader mode pretty-prints the document with syntax highlighting; editor mode preserves the original plain-text source.
+- **JSON Lines (`.jsonl` / `.ndjson`)** — each non-empty line renders as a separate pretty-printed, highlighted record with a separator. Malformed records remain visible with a warning marker.
+- Live reload, change flashes, follow mode, find, themes, printing, and PDF export work for these formats too. The statistics subtitle reports the JSON Lines record count.
+
 ### Highlighter
 
 A real marker pen for reading:
@@ -73,7 +79,7 @@ A real marker pen for reading:
 
 ### Agent-friendly
 
-Designed to sit open while an AI agent (or any other program) works on your Markdown files:
+Designed to sit open while an AI agent (or any other program) works on your Markdown, JSON, and JSON Lines files:
 
 - **Live reload** — when the file changes on disk, the view refreshes in place within a fraction of a second, preserving your scroll position and selection. Unsaved local edits are never overwritten. Works with atomic saves (write-temp-then-rename), which is how most editors and agents write files.
 - **Change flashes** — blocks that changed in a reload flash briefly, so you see at a glance what was just added or edited.
@@ -88,6 +94,7 @@ Designed to sit open while an AI agent (or any other program) works on your Mark
 
 ```sh
 mdlight notes.md                          # open a file
+mdlight results.json events.jsonl         # JSON and JSON Lines work too
 mdlight a.md b.md c.md                    # open several
 mdlight --heading "Task 3" plan.md        # open and jump to a heading
 ```

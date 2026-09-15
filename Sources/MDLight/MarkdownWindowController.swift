@@ -31,6 +31,10 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     private var trackedFindSelection = NSRange(location: NSNotFound, length: 0)
     private var trackedFindIndex: Int?
 
+    private var documentFormat: DocumentFormat {
+        markdownDocument?.documentFormat ?? .markdown
+    }
+
     private lazy var viewModeGroup = NSToolbarItemGroup(
         itemIdentifier: .viewMode,
         images: [symbolImage("eye"), symbolImage("pencil"), symbolImage("rectangle.split.2x1")],
@@ -148,7 +152,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         guard let url = link as? URL, url.isFileURL else { return false }
-        if ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) {
+        if DocumentFormat.supportedExtensions.contains(url.pathExtension.lowercased()) {
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
                 if let error {
                     NSAlert(error: error).runModal()
@@ -356,6 +360,12 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     private func updateHighlighterPresentation() {
+        let supportsHighlighting = documentFormat == .markdown
+        if !supportsHighlighting {
+            highlighterMode = false
+        }
+        highlighterButton.isEnabled = supportsHighlighting
+        penPopUp.isEnabled = supportsHighlighting
         let pen = MarkerPen.pen(named: settings.markerPenName)
         highlighterButton.contentTintColor = highlighterMode ? pen.color.blended(withFraction: 0.35, of: .black) : nil
         previewTextView.highlighterCursor = highlighterMode ? highlighterCursor(for: pen) : nil
@@ -885,9 +895,10 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     /// the bottom, tail-style), and briefly flashes the blocks that changed.
     func applyExternalUpdate(_ text: String) {
         let oldSource = editorTextView.string as NSString
-        var oldBlockTexts = Set<String>()
+        var oldBlockTextCounts: [String: Int] = [:]
         for block in blocks where NSMaxRange(block.sourceRange) <= oldSource.length {
-            oldBlockTexts.insert(oldSource.substring(with: block.sourceRange))
+            let blockText = oldSource.substring(with: block.sourceRange)
+            oldBlockTextCounts[blockText, default: 0] += 1
         }
 
         let editorOrigin = editorScrollView.contentView.bounds.origin
@@ -920,18 +931,23 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         }
         previewScrollView.reflectScrolledClipView(previewClip)
 
-        flashChangedBlocks(previousBlockTexts: oldBlockTexts)
+        flashChangedBlocks(previousBlockTextCounts: oldBlockTextCounts)
         scheduleFindOverviewUpdate()
     }
 
-    private func flashChangedBlocks(previousBlockTexts: Set<String>) {
+    private func flashChangedBlocks(previousBlockTextCounts: [String: Int]) {
         guard let layoutManager = previewTextView.layoutManager else { return }
         let source = editorTextView.string as NSString
         let flashColor = palette.link.withAlphaComponent(0.16)
         var flashed = false
+        var remainingBlockTextCounts = previousBlockTextCounts
         for block in blocks {
             guard NSMaxRange(block.sourceRange) <= source.length else { continue }
-            guard !previousBlockTexts.contains(source.substring(with: block.sourceRange)) else { continue }
+            let blockText = source.substring(with: block.sourceRange)
+            if let count = remainingBlockTextCounts[blockText], count > 0 {
+                remainingBlockTextCounts[blockText] = count - 1
+                continue
+            }
             layoutManager.addTemporaryAttribute(.backgroundColor, value: flashColor, forCharacterRange: block.previewRange)
             flashed = true
         }
@@ -1071,7 +1087,12 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     private func renderPreview() {
         let baseURL = markdownDocument?.fileURL?.deletingLastPathComponent()
-        let result = MarkdownRenderer.renderDocument(editorTextView.string, settings: settings, baseURL: baseURL)
+        let result = DocumentRenderer.render(
+            editorTextView.string,
+            format: documentFormat,
+            settings: settings,
+            baseURL: baseURL
+        )
         previewTextView.textStorage?.setAttributedString(result.attributedString)
         previewTextView.setSelectedRange(NSRange(location: 0, length: 0))
         headings = result.headings
@@ -1081,7 +1102,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         scheduleFindOverviewUpdate()
     }
 
-    private func updateStatistics(_ result: MarkdownRenderResult) {
+    private func updateStatistics(_ result: DocumentRenderResult) {
         guard settings.showStats else {
             window?.subtitle = ""
             return
@@ -1091,7 +1112,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         let tokens = max(1, text.utf8.count / 4)
 
         var parts: [String] = []
-        if result.tasksTotal > 0 {
+        if let recordsCount = result.recordsCount {
+            parts.append("\(recordsCount) \(recordsCount == 1 ? "record" : "records")")
+        } else if result.tasksTotal > 0 {
             parts.append("\(result.tasksCompleted)/\(result.tasksTotal) tasks")
         }
         parts.append("\(formatCount(words)) words")
@@ -1149,11 +1172,19 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     func toggleHighlighterMode() {
+        guard documentFormat == .markdown else {
+            NSSound.beep()
+            return
+        }
         highlighterMode.toggle()
         syncControls()
     }
 
     @objc func highlightSelection(_ sender: Any?) {
+        guard documentFormat == .markdown else {
+            NSSound.beep()
+            return
+        }
         if window?.firstResponder === editorTextView, editorTextView.selectedRange().length > 0 {
             let source = editorTextView.string as NSString
             let selection = trimmedRange(editorTextView.selectedRange(), in: source)

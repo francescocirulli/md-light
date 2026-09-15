@@ -1,8 +1,8 @@
 #!/bin/bash
-# mdlight — open Markdown files in MDLight from the terminal.
+# mdlight — open Markdown, JSON, and JSON Lines files in MDLight.
 #
 # Usage:
-#   mdlight file.md [more.md ...]
+#   mdlight file.md [results.json events.jsonl ...]
 #   mdlight --heading "Section Name" file.md
 set -euo pipefail
 
@@ -17,7 +17,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "usage: mdlight [--heading NAME] file.md [more.md ...]"
+      echo "usage: mdlight [--heading NAME] file [more files ...]"
       exit 0
       ;;
     *)
@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ ${#files[@]} -gt 0 ] || { echo "usage: mdlight [--heading NAME] file.md [more.md ...]" >&2; exit 1; }
+[ ${#files[@]} -gt 0 ] || { echo "usage: mdlight [--heading NAME] file [more files ...]" >&2; exit 1; }
 
 urlencode() {
   local s="$1" out="" c hex i

@@ -1,29 +1,5 @@
 import AppKit
 
-struct OutlineHeading {
-    let level: Int
-    let title: String
-    /// Character range of the heading in the rendered preview string (UTF-16).
-    let previewRange: NSRange
-    /// Character offset of the heading line in the markdown source (UTF-16).
-    let sourceLocation: Int
-}
-
-/// A text-bearing block (paragraph, heading, list item, quote) with its range in
-/// the rendered preview and the corresponding range in the markdown source.
-struct RenderedBlock {
-    let previewRange: NSRange
-    let sourceRange: NSRange
-}
-
-struct MarkdownRenderResult {
-    let attributedString: NSAttributedString
-    let headings: [OutlineHeading]
-    let blocks: [RenderedBlock]
-    let tasksTotal: Int
-    let tasksCompleted: Int
-}
-
 extension NSAttributedString.Key {
     /// Present on task-list checkbox glyphs; the value is the UTF-16 offset of
     /// the task's line in the markdown source.
@@ -45,7 +21,7 @@ enum MarkdownRenderer {
         renderDocument(markdown, settings: settings, baseURL: baseURL).attributedString
     }
 
-    static func renderDocument(_ markdown: String, settings: ReadingSettings, baseURL: URL? = nil) -> MarkdownRenderResult {
+    static func renderDocument(_ markdown: String, settings: ReadingSettings, baseURL: URL? = nil) -> DocumentRenderResult {
         let palette = ReaderPalette.palette(for: settings.theme)
         let bodyFont = baseFont(settings.font, size: settings.fontSize)
         let style = Style(
@@ -191,7 +167,14 @@ enum MarkdownRenderer {
             appendNewline(to: output, style: style)
         }
 
-        return MarkdownRenderResult(attributedString: output, headings: headings, blocks: blocks, tasksTotal: tasksTotal, tasksCompleted: tasksCompleted)
+        return DocumentRenderResult(
+            attributedString: output,
+            headings: headings,
+            blocks: blocks,
+            tasksTotal: tasksTotal,
+            tasksCompleted: tasksCompleted,
+            recordsCount: nil
+        )
     }
 
     private static func appendInline(_ text: String, to output: NSMutableAttributedString, baseFont: NSFont, paragraph: NSParagraphStyle, style: Style) {

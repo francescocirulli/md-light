@@ -6,6 +6,10 @@ final class MarkdownDocument: NSDocument {
     var markdownText = ""
     private var watcher: FileWatcher?
 
+    var documentFormat: DocumentFormat {
+        DocumentFormat.format(for: fileURL)
+    }
+
     override var fileURL: URL? {
         didSet {
             if let fileURL {
@@ -77,7 +81,11 @@ final class MarkdownDocument: NSDocument {
     }
 
     override func fileNameExtension(forType typeName: String?, saveOperation: NSDocument.SaveOperationType) -> String? {
-        "md"
+        if let existingExtension = fileURL?.pathExtension.lowercased(),
+           DocumentFormat.supportedExtensions.contains(existingExtension) {
+            return existingExtension
+        }
+        return documentFormat.preferredFilenameExtension
     }
 
     override func printOperation(withSettings printSettings: [NSPrintInfo.AttributeKey: Any]) throws -> NSPrintOperation {
@@ -93,7 +101,7 @@ final class MarkdownDocument: NSDocument {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         var baseName = displayName ?? "Document"
-        for ext in ["md", "markdown", "mdown", "mkd"] where baseName.lowercased().hasSuffix(".\(ext)") {
+        for ext in DocumentFormat.supportedExtensions where baseName.lowercased().hasSuffix(".\(ext)") {
             baseName = String(baseName.dropLast(ext.count + 1))
         }
         panel.nameFieldStringValue = baseName
@@ -139,7 +147,13 @@ final class MarkdownDocument: NSDocument {
         textView.textContainer?.lineFragmentPadding = 0
         textView.drawsBackground = false
 
-        textView.textStorage?.setAttributedString(MarkdownRenderer.render(markdownText, settings: settings, baseURL: fileURL?.deletingLastPathComponent()))
+        let rendered = DocumentRenderer.render(
+            markdownText,
+            format: documentFormat,
+            settings: settings,
+            baseURL: fileURL?.deletingLastPathComponent()
+        )
+        textView.textStorage?.setAttributedString(rendered.attributedString)
         if let container = textView.textContainer, let layoutManager = textView.layoutManager {
             layoutManager.ensureLayout(for: container)
             let used = layoutManager.usedRect(for: container)

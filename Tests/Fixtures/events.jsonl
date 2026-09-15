@@ -1,0 +1,5 @@
+{"event":"started","run":17}
+{"event":"progress","percent":50}
+not valid json
+{"event":"progress","percent":50}
+{"event":"finished","ok":true}
