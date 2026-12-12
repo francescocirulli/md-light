@@ -7,6 +7,7 @@ enum JSONRendererTests {
 
     static func main() {
         MarkdownRendererTests.run { passed, message in expect(passed, message) }
+        ReviewTests.run { passed, message in expect(passed, message) }
         testDocumentFormatDetection()
         testJSONPrettyPrintingAndHighlighting()
         testInvalidJSONFallback()

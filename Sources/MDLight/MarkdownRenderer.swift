@@ -43,15 +43,22 @@ enum MarkdownRenderer {
         let source = markdown as NSString
         var lines: [String] = []
         var lineOffsets: [Int] = []
+        let hasComments = source.range(of: ReviewComment.prefix, options: .literal).location != NSNotFound
+        var review = ReviewFile()
         var offset = 0
         while offset < source.length {
             var end = 0
             var contentsEnd = 0
             source.getLineStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: offset, length: 0))
             lineOffsets.append(offset)
-            lines.append(source.substring(with: NSRange(location: offset, length: contentsEnd - offset)))
+            let range = NSRange(location: offset, length: contentsEnd - offset)
+            let line = source.substring(with: range)
+            lines.append(line)
+            if hasComments { review.read(line, at: range) }
             offset = end
         }
+        var comments = review.comments
+        let commentOffsets = Set(comments.map { $0.sourceRange.location })
         let bodyStyle = paragraph(spacingAfter: settings.fontSize * 0.75, lineHeightMultiple: 1.24)
         let headingFonts = (1...6).map { headingFont(level: $0, settings: settings) }
         var index = 0
@@ -66,13 +73,17 @@ enum MarkdownRenderer {
         }
 
         while index < lines.count {
+            if !commentOffsets.isEmpty && commentOffsets.contains(lineOffsets[index]) {
+                index += 1
+                continue
+            }
             let line = lines[index]
             let trimmed = trim(line)
 
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
                 let startLine = index
                 let start = output.length
-                let fence = trimmed.prefix { $0 == trimmed.first }
+                let fence = String(trimmed.prefix { $0 == trimmed.first })
                 let language = trimmed.dropFirst(fence.count)
                     .trimmingCharacters(in: .whitespaces)
                     .components(separatedBy: .whitespaces)
@@ -83,7 +94,7 @@ enum MarkdownRenderer {
                 while index < lines.count {
                     let candidate = lines[index]
                     let closing = candidate.trimmingCharacters(in: .whitespaces)
-                    if closing.hasPrefix(fence), closing.dropFirst(fence.count).allSatisfy({ $0 == fence.first }) {
+                    if ReviewFile.closesFence(closing, fence: fence) {
                         break
                     }
                     codeLines.append(candidate)
@@ -184,7 +195,7 @@ enum MarkdownRenderer {
                 let start = output.length
                 var tableLines = [line]
                 index += 1
-                while index < lines.count, lines[index].utf8.contains(124),
+                while index < lines.count, lines[index].utf8.contains(124), !commentOffsets.contains(lineOffsets[index]),
                       looksLikeTableRow(lines[index]) || !isBlockStart(lines[index]) {
                     tableLines.append(lines[index])
                     index += 1
@@ -199,7 +210,8 @@ enum MarkdownRenderer {
             let paragraphStartLine = index
             var paragraphLines = [line]
             index += 1
-            while index < lines.count && !trim(lines[index]).isEmpty && !isBlockStart(lines[index]) && !startsTable(lines, at: index) {
+            while index < lines.count, !trim(lines[index]).isEmpty, !isBlockStart(lines[index]),
+                  !startsTable(lines, at: index), !commentOffsets.contains(lineOffsets[index]) {
                 paragraphLines.append(lines[index])
                 index += 1
             }
@@ -212,6 +224,10 @@ enum MarkdownRenderer {
             appendNewline(to: output, style: style)
         }
 
+        for index in comments.indices {
+            let note = comments[index].note
+            comments[index].previewRange = note.anchor(in: output.mutableString, blocks: blocks, lineOffsets: lineOffsets)
+        }
         output.endEditing()
         return DocumentRenderResult(
             attributedString: output,
@@ -219,7 +235,8 @@ enum MarkdownRenderer {
             blocks: blocks,
             tasksTotal: tasksTotal,
             tasksCompleted: tasksCompleted,
-            recordsCount: nil
+            recordsCount: nil,
+            comments: comments
         )
     }
 

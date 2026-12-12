@@ -6,6 +6,16 @@
 #   mdlight --heading "Section Name" file.md
 set -euo pipefail
 
+if [ "${1:-}" = "--comments" ]; then
+  [ "$#" -eq 2 ] || { echo "usage: mdlight --comments file.md" >&2; exit 2; }
+  app="$HOME/Applications/MDLight.app"
+  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  if [ -x "$script_dir/../build/MDLight.app/Contents/MacOS/MDLight" ]; then
+    app="$script_dir/../build/MDLight.app"
+  fi
+  exec "$app/Contents/MacOS/MDLight" --comments "$2"
+fi
+
 heading=""
 files=()
 
@@ -18,6 +28,7 @@ while [ $# -gt 0 ]; do
       ;;
     -h|--help)
       echo "usage: mdlight [--heading NAME] file [more files ...]"
+      echo "       mdlight --comments file.md   Print open comments as JSON Lines"
       exit 0
       ;;
     *)

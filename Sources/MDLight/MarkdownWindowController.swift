@@ -19,6 +19,10 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     private let dividerView = SeparatorView()
     private let outline = ReaderOutline()
     private var emptyReader: EmptyReaderView?
+    private var comments: [LocatedComment] = []
+    private var commentsPanel: CommentsPanel?
+    private var showingComments = false
+    private lazy var commentsButton = NSButton(image: symbolImage("text.bubble"), target: self, action: #selector(commentsClicked))
     private var pendingReadingLocation: Int?
     private var renderedImageWidth: CGFloat?
     private var subtitle = ""
@@ -88,6 +92,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     init(markdownDocument: MarkdownDocument) {
         self.markdownDocument = markdownDocument
+        if markdownDocument.fileURL == nil && markdownDocument.markdownText.isEmpty {
+            settings.mode = .reader
+        }
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1060, height: 780),
@@ -113,7 +120,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             object: nil
         )
 
-        let windowToolbar = NSToolbar(identifier: "MDLightToolbar")
+        // AppKit synchronizes visibility and items for toolbars sharing an identifier.
+        // Home hides its controls, and Markdown and JSON have different item sets.
+        let windowToolbar = NSToolbar(identifier: "MDLightToolbar.\(UUID().uuidString)")
         windowToolbar.delegate = self
         windowToolbar.displayMode = .iconOnly
         windowToolbar.allowsUserCustomization = false
@@ -178,6 +187,12 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     func windowDidResize(_ notification: Notification) {
         refreshLayout()
         scheduleFindOverviewUpdate()
+    }
+
+    @objc func toggleDocumentToolbar(_ sender: Any?) {
+        guard emptyReader == nil, let toolbar = window?.toolbar else { return }
+        toolbar.isVisible.toggle()
+        refreshLayout()
     }
 
     @objc func selectReaderMode(_ sender: Any?) {
@@ -269,12 +284,12 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         documentFormat == .markdown
-            ? [.outline, .viewMode, .highlighter, .flexibleSpace, .find, .appearance]
+            ? [.outline, .viewMode, .highlighter, .comments, .flexibleSpace, .find, .appearance]
             : [.viewMode, .flexibleSpace, .find, .appearance]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.outline, .viewMode, .highlighter, .find, .appearance, .flexibleSpace, .space]
+        [.outline, .viewMode, .highlighter, .comments, .find, .appearance, .flexibleSpace, .space]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -287,6 +302,14 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
                 item.toolTip = tip
             }
             return viewModeGroup
+        case .comments:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Comments"
+            commentsButton.imagePosition = .imageLeading
+            commentsButton.setAccessibilityLabel("Comments")
+            commentsButton.toolTip = "Show comments or comment on selected text (⌘⇧M)"
+            item.view = commentsButton
+            return item
         case .highlighter:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = "Highlighter"
@@ -517,6 +540,10 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             self?.toggleTask(atSourceLocation: sourceLocation) ?? false
         }
 
+        previewTextView.onCommentClick = { [weak self] id in
+            self?.setCommentsVisible(true)
+            self?.commentsPanel?.reveal(id)
+        }
         previewScrollView.documentView = previewTextView
     }
 
@@ -955,7 +982,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         if !renderImmediately && settings.mode != .editor && pendingReadingLocation == nil {
             pendingReadingLocation = topLocation(in: previewTextView)
         }
-        settings.save()
+        if !renderImmediately { settings.save() }
         syncControls()
 
         // System controls (segmented controls, labels, scrollers) draw for the
@@ -1023,7 +1050,14 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         contentHost.frame = rootBounds
 
         var contentBounds = contentHost.bounds
-        if settings.showOutline && documentFormat == .markdown && (settings.mode != .reader || !editorTextView.string.isEmpty) {
+        if showingComments, let panel = commentsPanel, emptyReader == nil {
+            let width = min(330, max(276, floor(contentBounds.width * 0.3)))
+            panel.frame = NSRect(x: contentBounds.maxX - width, y: 0, width: width, height: contentBounds.height)
+            contentBounds.size.width -= width
+        }
+        commentsPanel?.isHidden = !showingComments || emptyReader != nil
+        let hasRoom = !showingComments || contentBounds.width >= (settings.mode == .split ? 880 : 630)
+        if hasRoom && settings.showOutline && documentFormat == .markdown && (settings.mode != .reader || !editorTextView.string.isEmpty) {
             let outlineWidth = min(250, max(170, floor(contentBounds.width * 0.22)))
             outline.isHidden = false
             outlineDividerView.isHidden = false
@@ -1063,11 +1097,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         if let renderedImageWidth, renderedImageWidth != imageWidth, !previewScrollView.isHidden {
             scheduleRender()
         }
-        if let emptyReader {
-            let size = emptyReader.fittingSize
-            emptyReader.frame = NSRect(x: floor(contentBounds.midX - size.width / 2),
-                                       y: floor(contentBounds.midY - size.height / 2), width: size.width, height: size.height)
-        }
+        emptyReader?.frame = contentBounds
         previewTextView.updateCopyButtons()
         scheduleFindOverviewUpdate()
     }
@@ -1116,6 +1146,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         renderedImageWidth = text.containsAttachments ? renderSettings.lineWidth : nil
         previewTextView.textStorage?.setAttributedString(text)
         previewTextView.setSelectedRange(NSIntersectionRange(selection, NSRange(location: 0, length: text.length)))
+        updateComments(result.comments)
         headings = result.headings
         blocks = result.blocks
         outline.update(headings, palette: palette)
@@ -1129,16 +1160,139 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         scheduleFindOverviewUpdate()
     }
 
+    // MARK: - Markdown review
+
+    private func updateComments(_ items: [LocatedComment]) {
+        guard documentFormat == .markdown else { return }
+        comments = items
+        let open = items.filter { $0.note.status == .open }
+        commentsButton.title = open.isEmpty ? "" : "\(open.count)"
+        commentsButton.imagePosition = open.isEmpty ? .imageOnly : .imageLeading
+        commentsButton.contentTintColor = showingComments || !open.isEmpty ? palette.link : nil
+        commentsButton.sizeToFit()
+        commentsPanel?.palette = palette
+        commentsPanel?.update(items)
+        guard !open.isEmpty, let storage = previewTextView.textStorage else { return }
+        // Reader-only annotations. The renderer used by PDF and print stays clean.
+        storage.beginEditing()
+        for item in open {
+            guard let range = item.previewRange else { continue }
+            storage.addAttributes([.reviewID: item.note.id, .toolTip: item.note.text,
+                                   .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
+                                   .underlineColor: NSColor.systemOrange], range: range)
+        }
+        storage.endEditing()
+    }
+
+    private func setCommentsVisible(_ visible: Bool) {
+        guard documentFormat == .markdown, emptyReader == nil, visible != showingComments else { return }
+        if visible && commentsPanel == nil {
+            let panel = CommentsPanel()
+            panel.palette = palette
+            panel.onClose = { [weak self] in self?.setCommentsVisible(false) }
+            panel.onNew = { [weak self] in self?.addComment(nil) }
+            panel.onSave = { [weak self] original, note in self?.saveComment(original, note) ?? false }
+            panel.onJump = { [weak self] item in
+                guard let self, let range = item.previewRange, NSMaxRange(range) <= (self.previewTextView.textStorage?.length ?? 0) else { return }
+                if self.settings.mode == .editor { self.setMode(.reader) }
+                self.previewTextView.scrollRangeToVisible(range)
+                self.previewTextView.showFindIndicator(for: range)
+            }
+            panel.onCopy = { [weak self] in self?.copyReview() }
+            commentsPanel = panel
+            contentHost.addSubview(panel)
+            panel.update(comments)
+            updateCommentSaveStatus()
+        }
+        let location = topLocation(in: previewTextView)
+        showingComments = visible
+        commentsButton.contentTintColor = visible || comments.contains { $0.note.status == .open } ? palette.link : nil
+        refreshLayout()
+        if settings.mode != .editor && location > 0 {
+            scrollTextView(previewTextView, in: previewScrollView, toCharacterLocation: location)
+        }
+        if !visible { focusActivePane() }
+    }
+
+    @objc private func commentsClicked() {
+        if settings.mode != .editor && previewTextView.selectedRange().length > 0 {
+            addComment(nil)
+        } else {
+            toggleComments(nil)
+        }
+    }
+
+    @objc func toggleComments(_ sender: Any?) { setCommentsVisible(!showingComments) }
+
+    @objc func addComment(_ sender: Any?) {
+        guard documentFormat == .markdown, emptyReader == nil else { NSSound.beep(); return }
+        if renderWorkItem != nil { renderPreview() }
+        let range = settings.mode == .editor ? NSRange(location: 0, length: 0) : previewTextView.selectedRange()
+        let note = ReviewComment.draft(selection: range, preview: previewTextView.string as NSString,
+                                       source: editorTextView.string as NSString, blocks: blocks, headings: headings)
+        setCommentsVisible(true)
+        if range.length > 0 { previewTextView.scrollRangeToVisible(range) }
+        commentsPanel?.compose(note)
+    }
+
+    func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
+        if textView === previewTextView && documentFormat == .markdown && emptyReader == nil {
+            let item = NSMenuItem(title: "Add Comment…", action: #selector(addComment(_:)), keyEquivalent: "M")
+            item.keyEquivalentModifierMask = [.command, .shift]
+            item.target = self
+            menu.insertItem(.separator(), at: 0)
+            menu.insertItem(item, at: 0)
+        }
+        return menu
+    }
+
+    func updateCommentSaveStatus() {
+        guard let panel = commentsPanel, let document = markdownDocument else { return }
+        panel.needsFileSave = document.fileURL == nil || document.isDocumentEdited
+    }
+
+    private func saveComment(_ original: ReviewComment?, _ updated: ReviewComment?) -> Bool {
+        guard let document = markdownDocument, documentFormat == .markdown else { return false }
+        do {
+            // Catch writes during the file watcher's debounce window before computing offsets.
+            let autosave = document.fileURL != nil && !document.isDocumentEdited
+            if autosave { try document.reloadFromDiskIfChanged() }
+            let (range, markup) = try ReviewFile.edit(in: editorTextView.string as NSString, original: original, updated: updated)
+            let selection = editorTextView.selectedRange()
+            guard replaceEditorText(in: range, with: markup) else { return false }
+            if NSMaxRange(selection) <= range.location { editorTextView.setSelectedRange(selection) }
+            previewTextView.setSelectedRange(NSRange(location: 0, length: 0))
+            renderPreview()
+            if autosave { document.save(nil) }
+            return true
+        } catch {
+            if let window { NSAlert(error: error).beginSheetModal(for: window) }
+            return false
+        }
+    }
+
+    private func copyReview() {
+        if renderWorkItem != nil { renderPreview() }
+        let path = markdownDocument?.fileURL?.path ?? "Untitled (unsaved)"
+        let text = ReviewFile.handoff(path: path, comments: comments)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
     private func updateEmptyState() {
-        let show = settings.mode == .reader && editorTextView.string.isEmpty && documentFormat == .markdown
+        let show = settings.mode == .reader && editorTextView.string.isEmpty && markdownDocument?.fileURL == nil
         if show && emptyReader == nil {
             let placeholder = EmptyReaderView(target: self)
             emptyReader = placeholder
             contentHost.addSubview(placeholder)
+            window?.toolbar?.isVisible = false
+            if markdownDocument?.fileURL == nil { window?.titleVisibility = .hidden }
             refreshLayout()
         } else if !show, let emptyReader {
             emptyReader.removeFromSuperview()
             self.emptyReader = nil
+            window?.toolbar?.isVisible = true
+            window?.titleVisibility = .visible
             refreshLayout()
         }
     }
@@ -1152,7 +1306,12 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     private func updateStatistics(_ result: DocumentRenderResult) {
-        let text = editorTextView.string
+        var text = editorTextView.string
+        if !comments.isEmpty {
+            let body = NSMutableString(string: text)
+            for item in comments.reversed() { body.deleteCharacters(in: item.sourceRange) }
+            text = body as String
+        }
         var words = 0
         var inWord = false
         for scalar in text.unicodeScalars {
@@ -1417,10 +1576,12 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         return match.range.length
     }
 
-    private func replaceEditorText(in range: NSRange, with replacement: String) {
-        guard editorTextView.shouldChangeText(in: range, replacementString: replacement) else { return }
+    @discardableResult
+    private func replaceEditorText(in range: NSRange, with replacement: String) -> Bool {
+        guard editorTextView.shouldChangeText(in: range, replacementString: replacement) else { return false }
         editorTextView.textStorage?.replaceCharacters(in: range, with: replacement)
         editorTextView.didChangeText()
+        return true
     }
 
     private func trimmedRange(_ range: NSRange, in text: NSString) -> NSRange {
@@ -1566,6 +1727,7 @@ extension NSToolbarItem.Identifier {
     static let outline = NSToolbarItem.Identifier("outline")
     static let viewMode = NSToolbarItem.Identifier("viewMode")
     static let highlighter = NSToolbarItem.Identifier("highlighter")
+    static let comments = NSToolbarItem.Identifier("comments")
     static let find = NSToolbarItem.Identifier("find")
     static let appearance = NSToolbarItem.Identifier("appearance")
 }
@@ -1671,7 +1833,12 @@ class FindTrackingTextView: NSTextView {
     }
 }
 
+private extension NSAttributedString.Key {
+    static let reviewID = NSAttributedString.Key("MDLightReviewID")
+}
+
 final class MarkerTextView: FindTrackingTextView {
+    var onCommentClick: ((String) -> Void)?
     private var copyButtons: [Int: NSButton] = [:]
     private var positioningButtons = false
 
@@ -1740,6 +1907,7 @@ final class MarkerTextView: FindTrackingTextView {
     // super.mouseDown runs the drag-selection tracking loop, so by the time it
     // returns the selection is final.
     override func mouseDown(with event: NSEvent) {
+        var commentID: String?
         if event.clickCount == 1, let onTaskClick, let storage = textStorage, storage.length > 0,
            let layoutManager, let textContainer {
             var point = convert(event.locationInWindow, from: nil)
@@ -1750,15 +1918,19 @@ final class MarkerTextView: FindTrackingTextView {
             if index < storage.length,
                layoutManager.boundingRect(forGlyphRange: layoutManager.glyphRange(
                    forCharacterRange: NSRange(location: index, length: 1), actualCharacterRange: nil
-               ), in: textContainer).insetBy(dx: -3, dy: -2).contains(point),
-               let sourceLocation = storage.attribute(.mdlightTaskToggle, at: index, effectiveRange: nil) as? Int,
-               onTaskClick(sourceLocation) {
-                return
+               ), in: textContainer).insetBy(dx: -3, dy: -2).contains(point) {
+                if let sourceLocation = storage.attribute(.mdlightTaskToggle, at: index, effectiveRange: nil) as? Int,
+                   onTaskClick(sourceLocation) { return }
+                if storage.attribute(.link, at: index, effectiveRange: nil) == nil {
+                    commentID = storage.attribute(.reviewID, at: index, effectiveRange: nil) as? String
+                }
             }
         }
         super.mouseDown(with: event)
         if selectedRange().length > 0 {
             onMouseSelection?()
+        } else if let commentID {
+            onCommentClick?(commentID)
         }
     }
 

@@ -176,27 +176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-enum RecentDocumentsStore {
-    private static let key = "recentDocumentPaths"
-    private static let limit = 10
-
-    static func note(_ url: URL) {
-        var paths = UserDefaults.standard.stringArray(forKey: key) ?? []
-        paths.removeAll { $0 == url.path }
-        paths.insert(url.path, at: 0)
-        UserDefaults.standard.set(Array(paths.prefix(limit)), forKey: key)
-    }
-
-    static func urls() -> [URL] {
-        let paths = UserDefaults.standard.stringArray(forKey: key) ?? []
-        return paths.filter { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
-    }
-
-    static func clear() {
-        UserDefaults.standard.removeObject(forKey: key)
-    }
-}
-
 final class RecentDocumentsMenuDelegate: NSObject, NSMenuDelegate {
     // NSMenu.delegate is weak; the shared instance keeps it alive.
     static let shared = RecentDocumentsMenuDelegate()
@@ -211,7 +190,7 @@ final class RecentDocumentsMenuDelegate: NSObject, NSMenuDelegate {
         for stored in RecentDocumentsStore.urls() where !urls.contains(stored) {
             urls.append(stored)
         }
-        urls = Array(urls.prefix(10))
+        urls = Array(urls.prefix(20))
 
         for url in urls {
             let item = NSMenuItem(title: url.lastPathComponent, action: #selector(openRecentDocument(_:)), keyEquivalent: "")
@@ -341,6 +320,10 @@ private enum MainMenuBuilder {
         let highlight = menuItem("Highlight Selection", "h", #selector(MarkdownWindowController.highlightSelection(_:)), nil)
         highlight.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(highlight)
+        let comment = menuItem("Add Comment…", "M", #selector(MarkdownWindowController.addComment(_:)), nil)
+        comment.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(comment)
+        menu.addItem(menuItem("Show or Hide Comments", "", #selector(MarkdownWindowController.toggleComments(_:)), nil))
         menu.addItem(.separator())
 
         let findMenu = NSMenu(title: "Find")
@@ -374,6 +357,9 @@ private enum MainMenuBuilder {
         menu.addItem(menuItem("Editor Mode", "2", #selector(AppDelegate.selectEditorMode(_:)), target))
         menu.addItem(menuItem("Split Mode", "3", #selector(AppDelegate.selectSplitMode(_:)), target))
         menu.addItem(.separator())
+        let toolbar = menuItem("Show or Hide Toolbar", "t", #selector(MarkdownWindowController.toggleDocumentToolbar(_:)), nil)
+        toolbar.keyEquivalentModifierMask = [.command, .option]
+        menu.addItem(toolbar)
         menu.addItem(menuItem("Toggle Outline", "0", #selector(AppDelegate.toggleOutline(_:)), target))
 
         let highlighterMode = menuItem("Highlighter Mode", "h", #selector(AppDelegate.toggleHighlighterMode(_:)), target)

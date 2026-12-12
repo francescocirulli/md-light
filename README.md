@@ -35,6 +35,12 @@ You can also do it from Finder:
 
 ## Features
 
+### Home
+
+Open MDLight without a file or press `Cmd-N` for the home screen. It remembers the last 20 distinct Markdown files, grouped by their containing folder. The most recently opened folder and file come first. Click a folder to collapse it, type part of a filename or folder path to filter, and press Return to open the first match. **Start Writing** and **Open File** are always available.
+
+History stays in local app preferences. The first launch imports the Markdown paths still in the previous version’s history. Opening JSON files does not displace Markdown entries. **File → Open Recent → Clear Menu** clears both histories.
+
 ### Reading
 
 - **Three view modes** — Reader, Editor, and Split (`Cmd-1/2/3` or the toolbar icons). The editor is plain monospaced Markdown; the reader is fully rendered.
@@ -74,6 +80,24 @@ A real marker pen for reading:
 - Highlights are saved **in the file**: yellow as `==text==`, other colors as `<mark style="background:#…">text</mark>` — both render in Obsidian and most Markdown tools, so your annotations travel with the document.
 - Selections spanning bold text, links, wrapped lines, or multiple paragraphs are handled correctly (one highlight per paragraph). On the dark theme, light highlights automatically get dark text for contrast.
 
+### Review with a coding agent
+
+1. Select a passage in Reader or the preview half of Split and press `Cmd-Shift-M`, right-click **Add Comment**, or click the speech bubble. With no selection, add a comment about the whole document.
+2. Write feedback and press `Cmd-Return` or click **Comment**. If the file already has unsaved changes or has never been saved, use `Cmd-S` to save everything together. Otherwise MDLight saves the comment immediately.
+3. Click **Copy for Agent** and paste the request into an agent that can access the file. It includes the path, open comments, selected quotes, IDs and original block locations. Nothing is sent automatically.
+4. Ask the agent to edit the file and add a `reply` string inside each addressed record. MDLight picks up the changes on disk. Click an underlined passage to find its comment, or the section name on a comment to jump back. A changed or ambiguous quote stays available for review.
+5. **Resolve** removes the comment from the open list. Use **Resolved** to reopen it or remove it from the file.
+
+Comments are part of the Markdown source. Anyone with the file can read them, including after resolution. They are hidden in Reader, print and PDF output. Edits to the passage itself do not remove its comment.
+
+For agents, each review record is a standalone HTML comment containing one JSON object at the end of the document. Preserve its ID, quote, original location, status and other fields. Use JSON escaping for line breaks and escape `<` and `>` as `\u003c` and `\u003e` to keep the record on one safe line.
+
+```md
+<!-- mdlight:comment {"id":"example","status":"open","text":"Can you verify the timing?","quote":"under one second","section":"Performance","line":12,"offset":16,"reply":"Verified on the sample document."} -->
+```
+
+`mdlight --comments plan.md` prints one JSON object per open comment to stdout without opening a window. An empty result means there are no open comments. Examples inside fenced code blocks are ignored.
+
 ### Agent-friendly
 
 Designed to sit open while an AI agent (or any other program) works on your Markdown, JSON, and JSON Lines files:
@@ -91,6 +115,7 @@ Designed to sit open while an AI agent (or any other program) works on your Mark
 
 ```sh
 mdlight notes.md                          # open a file
+mdlight --comments notes.md               # read open feedback as JSON Lines
 mdlight results.json events.jsonl         # JSON and JSON Lines work too
 mdlight a.md b.md c.md                    # open several
 mdlight --heading "Task 3" plan.md        # open and jump to a heading
@@ -115,10 +140,13 @@ This lets an agent end its work with a link that opens the exact section it want
 |----------|--------|
 | `Cmd-1` / `Cmd-2` / `Cmd-3` | Reader / Editor / Split mode |
 | `Cmd-0` | Toggle outline sidebar |
+| `Cmd-Option-T` | Show or hide the toolbar in this document |
 | `Cmd-Equals` / `Cmd-Minus` | Increase / decrease text size |
 | `Cmd-F` | Find |
 | `Cmd-Option-F` | Find and replace (editor) |
 | `Cmd-Shift-H` | Highlight selection |
+| `Cmd-Shift-M` | Add a comment |
+| `Cmd-Return` | Submit a comment |
 | `Cmd-Option-H` | Highlighter mode |
 | `Cmd-P` | Print |
 | `Cmd-S` | Save |

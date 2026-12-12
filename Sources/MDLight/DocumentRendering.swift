@@ -26,6 +26,7 @@ struct DocumentRenderResult {
     let tasksCompleted: Int
     /// The number of non-empty records in a line-delimited JSON document.
     let recordsCount: Int?
+    var comments: [LocatedComment] = []
 }
 
 extension OutlineHeading {

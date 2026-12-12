@@ -12,7 +12,7 @@ final class MarkdownDocument: NSDocument {
 
     override var fileURL: URL? {
         didSet {
-            if let fileURL {
+            if let fileURL, fileURL != oldValue, !windowControllers.isEmpty {
                 RecentDocumentsStore.note(fileURL)
             }
             startWatching()
@@ -23,14 +23,15 @@ final class MarkdownDocument: NSDocument {
         watcher = nil
         guard let url = fileURL else { return }
         watcher = FileWatcher(url: url) { [weak self] in
-            self?.reloadFromDiskIfChanged()
+            try? self?.reloadFromDiskIfChanged()
         }
     }
 
     // Adopts external edits (e.g. an agent updating a plan file) live, as long
     // as there are no unsaved local edits to clobber.
-    private func reloadFromDiskIfChanged() {
-        guard let url = fileURL, let data = try? Data(contentsOf: url) else { return }
+    func reloadFromDiskIfChanged() throws {
+        guard let url = fileURL else { return }
+        let data = try Data(contentsOf: url)
         let text = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .utf16)
             ?? String(decoding: data, as: UTF8.self)
@@ -61,9 +62,17 @@ final class MarkdownDocument: NSDocument {
     }
 
     override func makeWindowControllers() {
+        if let fileURL { RecentDocumentsStore.note(fileURL) }
         let controller = MarkdownWindowController(markdownDocument: self)
         addWindowController(controller)
         controller.showWindow(self)
+    }
+
+    override func updateChangeCount(_ change: NSDocument.ChangeType) {
+        super.updateChangeCount(change)
+        for case let controller as MarkdownWindowController in windowControllers {
+            controller.updateCommentSaveStatus()
+        }
     }
 
     override func data(ofType typeName: String) throws -> Data {
