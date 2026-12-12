@@ -6,6 +6,7 @@ enum JSONRendererTests {
     private static var failures = 0
 
     static func main() {
+        MarkdownRendererTests.run { passed, message in expect(passed, message) }
         testDocumentFormatDetection()
         testJSONPrettyPrintingAndHighlighting()
         testInvalidJSONFallback()
@@ -18,7 +19,7 @@ enum JSONRendererTests {
             fputs("\(failures) test(s) failed\n", stderr)
             exit(1)
         }
-        print("All JSON/JSONL tests passed")
+        print("All Markdown and JSON/JSONL tests passed")
     }
 
     private static var settings: ReadingSettings {

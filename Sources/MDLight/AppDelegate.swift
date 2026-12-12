@@ -110,6 +110,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeMarkdownWindowController()?.setReaderFont(.mono)
     }
 
+    @objc func largerText(_ sender: Any?) {
+        activeMarkdownWindowController()?.stepTextSize(by: 1)
+    }
+
+    @objc func smallerText(_ sender: Any?) {
+        activeMarkdownWindowController()?.stepTextSize(by: -1)
+    }
+
     @objc func selectSmallFontSize(_ sender: Any?) {
         activeMarkdownWindowController()?.setReaderFontSize(15)
     }
@@ -374,6 +382,8 @@ private enum MainMenuBuilder {
         menu.addItem(menuItem("Toggle Statistics", "", #selector(AppDelegate.toggleStats(_:)), target))
         menu.addItem(.separator())
 
+        menu.addItem(menuItem("Larger Text", "=", #selector(AppDelegate.largerText(_:)), target))
+        menu.addItem(menuItem("Smaller Text", "-", #selector(AppDelegate.smallerText(_:)), target))
         menu.addItem(submenuItem("Font", [
             menuItem("Sans", "", #selector(AppDelegate.selectSansFont(_:)), target),
             menuItem("Serif", "", #selector(AppDelegate.selectSerifFont(_:)), target),

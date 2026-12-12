@@ -76,11 +76,8 @@ enum JSONRenderer {
 
     private static func makeStyle(settings: ReadingSettings) -> Style {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineHeightMultiple = 1.12
-        paragraph.paragraphSpacingBefore = 8
-        paragraph.paragraphSpacing = 10
-        paragraph.headIndent = 12
-        paragraph.firstLineHeadIndent = 12
+        paragraph.lineHeightMultiple = 1.22
+        paragraph.headIndent = 18
         return Style(
             codeFont: .monospacedSystemFont(ofSize: max(12, settings.fontSize - 1), weight: .regular),
             palette: ReaderPalette.palette(for: settings.theme),
@@ -99,8 +96,7 @@ enum JSONRenderer {
         let baseAttributes: [NSAttributedString.Key: Any] = [
             .font: style.codeFont,
             .foregroundColor: style.palette.foreground,
-            .paragraphStyle: style.codeParagraph,
-            .backgroundColor: style.palette.codeBackground
+            .paragraphStyle: style.codeParagraph
         ]
 
         if let prettyPrinted {

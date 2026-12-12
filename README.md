@@ -10,11 +10,7 @@ It is intentionally built with AppKit and `NSTextView`, without Electron, npm pa
 make build
 ```
 
-The app bundle is created at:
-
-```text
-build/MDLight.app
-```
+The build creates `build/MDLight.app`. Run `make test` to check the Markdown, JSON, and JSON Lines renderers.
 
 ## Install
 
@@ -43,22 +39,23 @@ You can also do it from Finder:
 
 - **Three view modes** — Reader, Editor, and Split (`Cmd-1/2/3` or the toolbar icons). The editor is plain monospaced Markdown; the reader is fully rendered.
 - **Native titlebar toolbar** — outline toggle, view mode, highlighter, find, and an **Aa** popover with the reading settings: font (Sans / Serif / Mono), size, line width (Narrow to Full), and theme (System / Light / Sepia / Dark). All settings persist.
-- **Document outline** — a sidebar listing every heading, indented by level (`Cmd-0` or the sidebar toolbar button). Click a heading to jump to it in whichever pane is active.
-- **Find** — `Cmd-F` opens the native find bar in the reader or editor; `Cmd-Option-F` adds find-and-replace in the editor; `Cmd-G`/`Shift-Cmd-G` step through matches.
+- **Document outline** — press `Cmd-0` to see the current section and filter headings. Click a heading to jump to it, or press Return in the filter to jump to the first match. In Split mode, both panes jump together.
+- **Reading position** — switching views keeps the corresponding block in view. Use `Cmd-Equals` and `Cmd-Minus` to change text size without leaving the keyboard.
+- **Find** — `Cmd-F` opens the native find bar in the reader or editor; `Cmd-Option-F` adds find-and-replace in the editor; `Cmd-G`/`Shift-Cmd-G` step through matches. The title bar shows your position among matches, and marks along the right edge show where they occur.
 - **Open Recent that actually persists** — the recents menu survives app relaunches (MDLight keeps its own list in addition to the system one).
 
 ### Markdown rendering
 
 Fast native rendering for:
 
-- Headings, paragraphs, horizontal rules, blockquotes.
+- ATX and Setext headings, paragraphs with explicit line breaks, horizontal rules, and blockquotes.
 - Emphasis: `*italic*`, `**bold**`, `***bold italic***`, `~~strikethrough~~`, `==highlight==`, and `` `inline code` `` — including nesting.
 - Lists (bulleted, numbered, nested) and task lists (`- [ ]` / `- [x]` render as checkboxes).
-- **Real tables** with borders, a styled header row, and column alignment from the `:---:` separator row.
-- **Fenced code blocks with syntax highlighting** — a built-in, dependency-free tokenizer colors comments, strings, numbers, and keywords for Swift, JavaScript/TypeScript, Python, Go, Rust, C/C++, Java/Kotlin, JSON, shell, and YAML. Unknown languages render plain.
+- **Real tables** with borders, a styled header row, and column alignment from the `:---:` separator row. Outer pipes are optional. Escape a literal pipe as `\|`.
+- **Fenced code blocks with syntax highlighting** — a built-in, dependency-free tokenizer colors comments, strings, numbers, and keywords for Swift, JavaScript/TypeScript, Python, Go, Rust, C/C++, Java/Kotlin, JSON, shell, and YAML. Unknown languages render plain. Use the copy button in the upper-right corner of a code block to copy its contents without the fences.
 - **Mermaid diagrams** — fenced `mermaid` blocks render locally as theme-aware diagrams. Flowcharts, sequence diagrams, state/class/ER diagrams, Gantt charts, mind maps, timelines, pie charts, and the other diagram types supported by the bundled Mermaid engine work offline; invalid diagrams fall back to a readable error and their source.
 - **Local images** — `![alt](path)` loads files relative to the document (absolute and `~` paths too), scaled to the line width and cached. Missing or remote images show an `[alt]` placeholder.
-- **Smart links** — relative links to other Markdown files open in MDLight (so a folder of docs becomes navigable); other local files open in their default app; web links open in the browser.
+- **Smart links** — jump within the document with links like `[Build](#build)`. Relative links to other Markdown files open in MDLight (so a folder of docs becomes navigable); other local files open in their default app; web links open in the browser.
 - `<mark>` HTML tags, including `style="background:#RRGGBB"` colors.
 
 ### JSON and JSON Lines
@@ -118,6 +115,7 @@ This lets an agent end its work with a link that opens the exact section it want
 |----------|--------|
 | `Cmd-1` / `Cmd-2` / `Cmd-3` | Reader / Editor / Split mode |
 | `Cmd-0` | Toggle outline sidebar |
+| `Cmd-Equals` / `Cmd-Minus` | Increase / decrease text size |
 | `Cmd-F` | Find |
 | `Cmd-Option-F` | Find and replace (editor) |
 | `Cmd-Shift-H` | Highlight selection |

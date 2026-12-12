@@ -136,6 +136,7 @@ final class MarkdownDocument: NSDocument {
         settings.theme = .light
 
         let width = printInfo.paperSize.width - printInfo.leftMargin - printInfo.rightMargin
+        settings.lineWidth = width
         let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 1))
         textView.minSize = .zero
         textView.maxSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)

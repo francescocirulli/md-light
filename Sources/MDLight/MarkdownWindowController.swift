@@ -1,6 +1,6 @@
 import AppKit
 
-final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSToolbarDelegate {
+final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NSWindowDelegate, NSToolbarDelegate {
     private weak var markdownDocument: MarkdownDocument?
     private var settings = ReadingSettings.load()
     private var renderWorkItem: DispatchWorkItem?
@@ -11,19 +11,22 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     private let rootView = MarkdownRootView()
     private let contentHost = PaneHostView()
-    private let editorScrollView = NSScrollView()
+    private let editorScrollView = FindScrollView()
     private let editorTextView = FindTrackingTextView()
-    private let previewScrollView = NSScrollView()
+    private let previewScrollView = FindScrollView()
     private let previewTextView = MarkerTextView()
     private(set) var highlighterMode = false
     private let dividerView = SeparatorView()
-    private let outlineScrollView = NSScrollView()
-    private let outlineTableView = NSTableView()
+    private let outline = ReaderOutline()
+    private var emptyReader: EmptyReaderView?
+    private var pendingReadingLocation: Int?
+    private var renderedImageWidth: CGFloat?
+    private var subtitle = ""
     private let outlineDividerView = SeparatorView()
-    private let findStatusField = PassThroughTextField(frame: .zero)
+    private var findStatus: String?
     private let findMarkerView = FindOverviewMarkerView()
     private var findUpdateWorkItem: DispatchWorkItem?
-    private var findRefreshTimer: Timer?
+    private var findCache: (view: ObjectIdentifier, query: String, matches: [NSRange], fractions: [CGFloat]?)?
     private var findNavigationTargets: [ObjectIdentifier: FindNavigationTarget] = [:]
     private var findSearchFieldTargets: [ObjectIdentifier: FindNavigationTarget] = [:]
     private var trackedFindContextID: ObjectIdentifier?
@@ -55,6 +58,8 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         let popUp = NSPopUpButton(frame: .zero, pullsDown: false)
         popUp.controlSize = .small
         popUp.font = .systemFont(ofSize: 11)
+        popUp.toolTip = "Highlight color"
+        popUp.setAccessibilityLabel("Highlight color")
         for pen in MarkerPen.pens {
             let item = NSMenuItem(title: pen.name, action: nil, keyEquivalent: "")
             item.image = circleImage(pen.color)
@@ -120,7 +125,6 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         window.makeKeyAndOrderFront(nil)
         DispatchQueue.main.async { [weak self] in
             self?.refreshLayout()
-            self?.renderPreview()
             self?.focusActivePane()
         }
     }
@@ -141,6 +145,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     func textDidChange(_ notification: Notification) {
         guard !isApplyingDocumentText else { return }
+        findCache = nil
         markdownDocument?.replaceTextFromEditor(editorTextView.string)
         scheduleRender()
         scheduleFindOverviewUpdate()
@@ -151,7 +156,13 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-        guard let url = link as? URL, url.isFileURL else { return false }
+        guard let url = link as? URL else { return false }
+        if url.relativeString.hasPrefix("#") {
+            let fragment = String(url.relativeString.dropFirst())
+            jumpToHeading(named: fragment.removingPercentEncoding ?? fragment)
+            return true
+        }
+        guard url.isFileURL else { return false }
         if DocumentFormat.supportedExtensions.contains(url.pathExtension.lowercased()) {
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
                 if let error {
@@ -207,13 +218,22 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         window.contentView = rootView
         setupEditor()
         setupPreview()
-        setupOutline()
+        outline.onJump = { [weak self] heading in
+            self?.scroll(to: heading)
+            self?.focusActivePane()
+        }
+        for scroll in [editorScrollView, previewScrollView] {
+            scroll.contentView.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(paneScrolled(_:)),
+                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+            scroll.onFindBarChange = { [weak self] in self?.scheduleFindOverviewUpdate() }
+        }
         setupFindOverview()
 
         contentHost.editorView = editorScrollView
         contentHost.previewView = previewScrollView
         contentHost.dividerView = dividerView
-        contentHost.addSubview(outlineScrollView)
+        contentHost.addSubview(outline)
         contentHost.addSubview(outlineDividerView)
         contentHost.addSubview(dividerView)
         contentHost.addSubview(editorScrollView)
@@ -221,44 +241,36 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         contentHost.addSubview(findMarkerView)
 
         rootView.addSubview(contentHost)
-        rootView.addSubview(findStatusField)
     }
 
     deinit {
         findUpdateWorkItem?.cancel()
-        findRefreshTimer?.invalidate()
+        renderWorkItem?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func setupOutline() {
-        outlineScrollView.hasVerticalScroller = true
-        outlineScrollView.hasHorizontalScroller = false
-        outlineScrollView.autohidesScrollers = true
-        outlineScrollView.borderType = .noBorder
-        outlineScrollView.drawsBackground = false
+    @objc private func paneScrolled(_ notification: Notification) {
+        let inSource = notification.object as? NSClipView === editorScrollView.contentView
+        if !inSource && documentFormat == .markdown { previewTextView.updateCopyButtons() }
+        guard !outline.isHidden, !headings.isEmpty else { return }
+        if (settings.mode == .reader && inSource) || (settings.mode == .editor && !inSource) { return }
+        let view = inSource ? editorTextView : previewTextView
+        outline.track(location: topLocation(in: view), inSource: inSource)
+    }
 
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("heading"))
-        column.resizingMask = .autoresizingMask
-        outlineTableView.addTableColumn(column)
-        outlineTableView.headerView = nil
-        outlineTableView.backgroundColor = .clear
-        outlineTableView.intercellSpacing = NSSize(width: 0, height: 2)
-        outlineTableView.rowHeight = 22
-        outlineTableView.allowsEmptySelection = true
-        outlineTableView.allowsMultipleSelection = false
-        outlineTableView.style = .plain
-        outlineTableView.dataSource = self
-        outlineTableView.delegate = self
-        outlineTableView.target = self
-        outlineTableView.action = #selector(outlineRowClicked(_:))
-
-        outlineScrollView.documentView = outlineTableView
+    private func topLocation(in view: NSTextView) -> Int {
+        guard let manager = view.layoutManager, let container = view.textContainer,
+              let storage = view.textStorage, storage.length > 0 else { return 0 }
+        let y = max(0, view.visibleRect.minY - view.textContainerOrigin.y + 24)
+        return manager.characterIndex(for: NSPoint(x: 0, y: y), in: container, fractionOfDistanceBetweenInsertionPoints: nil)
     }
 
     // MARK: - Toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.outline, .viewMode, .highlighter, .flexibleSpace, .find, .appearance]
+        documentFormat == .markdown
+            ? [.outline, .viewMode, .highlighter, .flexibleSpace, .find, .appearance]
+            : [.viewMode, .flexibleSpace, .find, .appearance]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -271,6 +283,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             return imageToolbarItem(itemIdentifier, symbol: "sidebar.left", label: "Outline", action: #selector(outlineItemClicked(_:)))
         case .viewMode:
             viewModeGroup.label = "View"
+            for (item, tip) in zip(viewModeGroup.subitems, ["Reader (⌘1)", "Editor (⌘2)", "Split (⌘3)"]) {
+                item.toolTip = tip
+            }
             return viewModeGroup
         case .highlighter:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
@@ -313,9 +328,13 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 14
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
 
+        for control in [fontControl, fontSizeControl, widthControl, themeControl] {
+            control.widthAnchor.constraint(equalToConstant: 288).isActive = true
+            control.segmentDistribution = .fillEqually
+        }
         stack.addArrangedSubview(popoverRow("Font", fontControl))
         stack.addArrangedSubview(popoverRow("Size", fontSizeControl))
         stack.addArrangedSubview(popoverRow("Width", widthControl))
@@ -331,6 +350,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         row.alignment = .centerY
         row.spacing = 8
 
+        control.setAccessibilityLabel(title)
         let field = label(title)
         field.translatesAutoresizingMaskIntoConstraints = false
         field.widthAnchor.constraint(equalToConstant: 48).isActive = true
@@ -399,10 +419,11 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     @objc private func findItemClicked(_ sender: Any?) {
-        focusActivePane()
+        let target = activeFindContext.textView
+        window?.makeFirstResponder(target)
         let proxy = NSMenuItem()
         proxy.tag = NSTextFinder.Action.showFindInterface.rawValue
-        activeTextView.performTextFinderAction(proxy)
+        target.performTextFinderAction(proxy)
         scheduleFindOverviewUpdate()
     }
 
@@ -414,15 +435,11 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         }
     }
 
-    private var activeTextView: NSTextView {
-        settings.mode == .reader ? previewTextView : editorTextView
-    }
-
     private var activeFindContext: (textView: NSTextView, scrollView: NSScrollView) {
-        if editorScrollView.isFindBarVisible {
+        if editorScrollView.isFindBarVisible && !editorScrollView.isHidden {
             return (editorTextView, editorScrollView)
         }
-        if previewScrollView.isFindBarVisible {
+        if previewScrollView.isFindBarVisible && !previewScrollView.isHidden {
             return (previewTextView, previewScrollView)
         }
         if window?.firstResponder === previewTextView {
@@ -452,6 +469,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         editorTextView.autoresizingMask = [.width]
         editorTextView.textContainer?.widthTracksTextView = true
         editorTextView.textContainerInset = NSSize(width: 22, height: 22)
+        let sourceStyle = NSMutableParagraphStyle()
+        sourceStyle.lineHeightMultiple = 1.2
+        editorTextView.defaultParagraphStyle = sourceStyle
         editorTextView.allowsUndo = true
         editorTextView.isRichText = false
         editorTextView.isAutomaticQuoteSubstitutionEnabled = false
@@ -501,22 +521,6 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     private func setupFindOverview() {
-        findStatusField.isEditable = false
-        findStatusField.isSelectable = false
-        findStatusField.isBordered = false
-        findStatusField.isBezeled = false
-        findStatusField.drawsBackground = true
-        findStatusField.backgroundColor = .controlBackgroundColor
-        findStatusField.textColor = .secondaryLabelColor
-        findStatusField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        findStatusField.alignment = .center
-        findStatusField.lineBreakMode = .byClipping
-        findStatusField.wantsLayer = true
-        findStatusField.layer?.cornerRadius = 4
-        findStatusField.layer?.masksToBounds = true
-        findStatusField.setAccessibilityLabel("Find match position")
-        findStatusField.isHidden = true
-
         findMarkerView.isHidden = true
         findMarkerView.setAccessibilityLabel("Find result positions")
 
@@ -527,15 +531,6 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             object: nil
         )
 
-        findRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            guard self.shouldRefreshFindOverviewContinuously else { return }
-            self.updateFindOverview()
-        }
-    }
-
-    private var shouldRefreshFindOverviewContinuously: Bool {
-        editorScrollView.isFindBarVisible || previewScrollView.isFindBarVisible || !findStatusField.isHidden
     }
 
     private func wireFindNavigationControls() {
@@ -641,7 +636,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     private func advanceTrackedFindIndex(by delta: Int) {
         let context = activeFindContext
         guard let query = currentFindQuery(for: context.scrollView), !query.isEmpty else { return }
-        let matches = findMatches(for: query, in: context.textView.string as NSString)
+        let matches = findMatches(for: query, in: context.textView)
         guard !matches.isEmpty else { return }
 
         let contextID = ObjectIdentifier(context.textView)
@@ -698,8 +693,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             return
         }
 
-        let text = context.textView.string as NSString
-        let matches = findMatches(for: query, in: text)
+        let matches = findMatches(for: query, in: context.textView)
         if !context.scrollView.isFindBarVisible && !selectionIntersectsFindMatch(selection, matches: matches) {
             hideFindOverview()
             return
@@ -715,13 +709,15 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             return
         }
 
-        findStatusField.stringValue = matches.isEmpty
-            ? "0 of 0"
-            : "\((currentIndex ?? 0) + 1) of \(matches.count)"
-        positionFindStatusField(for: context.scrollView)
-        findStatusField.isHidden = false
+        // Keep the native search field, navigation arrows and Done button unobstructed.
+        findStatus = matches.isEmpty ? "No matches" : "Match \((currentIndex ?? 0) + 1) of \(matches.count)"
+        updateSubtitle()
 
-        findMarkerView.markerFractions = markerFractions(for: matches, in: context.textView)
+        if findCache?.fractions == nil {
+            let fractions = markerFractions(for: matches, in: context.textView)
+            findCache?.fractions = fractions
+        }
+        findMarkerView.markerFractions = findCache?.fractions ?? []
         findMarkerView.currentIndex = currentIndex
         positionFindMarkerView(for: context.scrollView)
         findMarkerView.isHidden = matches.isEmpty
@@ -735,7 +731,8 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     private func hideFindOverview() {
-        findStatusField.isHidden = true
+        findStatus = nil
+        updateSubtitle()
         findMarkerView.isHidden = true
     }
 
@@ -776,7 +773,10 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         return nil
     }
 
-    private func findMatches(for query: String, in text: NSString) -> [NSRange] {
+    private func findMatches(for query: String, in view: NSTextView) -> [NSRange] {
+        let id = ObjectIdentifier(view)
+        if let cache = findCache, cache.view == id, cache.query == query { return cache.matches }
+        let text = view.string as NSString
         guard !query.isEmpty, text.length > 0 else { return [] }
         var matches: [NSRange] = []
         var searchLocation = 0
@@ -789,6 +789,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             matches.append(match)
             searchLocation = match.location + match.length
         }
+        findCache = (id, query, matches, nil)
         return matches
     }
 
@@ -845,6 +846,11 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     private func markerFractions(for matches: [NSRange], in textView: NSTextView) -> [CGFloat] {
         guard let layoutManager = textView.layoutManager, let container = textView.textContainer else { return [] }
+        // Avoid forcing layout of the entire document for very common queries.
+        if matches.count > 2000 {
+            let length = CGFloat(max(1, textView.textStorage?.length ?? 0))
+            return matches.map { CGFloat($0.location) / length }
+        }
         layoutManager.ensureLayout(for: container)
         let usedRect = layoutManager.usedRect(for: container)
         let documentHeight = max(1, textView.bounds.height, usedRect.maxY + textView.textContainerInset.height * 2)
@@ -856,22 +862,6 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             let topBasedY = textView.isFlipped ? centerY : documentHeight - centerY
             return min(1, max(0, topBasedY / documentHeight))
         }
-    }
-
-    private func positionFindStatusField(for scrollView: NSScrollView) {
-        findStatusField.sizeToFit()
-        let width = max(68, ceil(findStatusField.intrinsicContentSize.width) + 16)
-        let height: CGFloat = 22
-        let rect: NSRect
-        if scrollView.isFindBarVisible, let findBarView = scrollView.findBarView {
-            let findBarRect = findBarView.convert(findBarView.bounds, to: rootView)
-            rect = NSRect(x: findBarRect.maxX - width - 56, y: findBarRect.midY - height / 2, width: width, height: height)
-        } else {
-            let scrollRect = scrollView.convert(scrollView.bounds, to: rootView)
-            rect = NSRect(x: scrollRect.maxX - width - 18, y: scrollRect.maxY - height - 10, width: width, height: height)
-        }
-        let x = min(max(rect.minX, rootView.bounds.minX + 8), rootView.bounds.maxX - width - 8)
-        findStatusField.frame = NSRect(x: x, y: rect.minY, width: width, height: height).integral
     }
 
     private func positionFindMarkerView(for scrollView: NSScrollView) {
@@ -888,6 +878,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     private func applyDocumentText(_ text: String) {
         isApplyingDocumentText = true
         editorTextView.string = text
+        if let style = editorTextView.defaultParagraphStyle, let storage = editorTextView.textStorage {
+            storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
+        }
         isApplyingDocumentText = false
     }
 
@@ -952,13 +945,16 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             flashed = true
         }
         guard flashed else { return }
-        let fullRange = NSRange(location: 0, length: (previewTextView.string as NSString).length)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-            self?.previewTextView.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
+            guard let view = self?.previewTextView, let storage = view.textStorage else { return }
+            view.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: storage.length))
         }
     }
 
     private func applySettings(renderImmediately: Bool) {
+        if !renderImmediately && settings.mode != .editor && pendingReadingLocation == nil {
+            pendingReadingLocation = topLocation(in: previewTextView)
+        }
         settings.save()
         syncControls()
 
@@ -979,15 +975,13 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         rootView.wantsLayer = true
         rootView.layer?.backgroundColor = palette.background.cgColor
         contentHost.palette = palette
-        outlineTableView.reloadData()
-
         editorTextView.backgroundColor = palette.background
         editorTextView.textColor = palette.foreground
         editorTextView.insertionPointColor = palette.foreground
         editorTextView.font = .monospacedSystemFont(ofSize: max(12, settings.fontSize - 1), weight: .regular)
 
         previewTextView.backgroundColor = palette.background
-        previewTextView.textColor = palette.foreground
+        previewTextView.linkTextAttributes = [.foregroundColor: palette.link, .underlineStyle: NSUnderlineStyle.single.rawValue]
 
         editorScrollView.backgroundColor = palette.background
         previewScrollView.backgroundColor = palette.background
@@ -1010,8 +1004,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
     private func updatePreviewGeometry() {
         let viewportWidth = max(1, previewScrollView.contentView.bounds.width)
-        let readableWidth = min(settings.lineWidth, max(240, viewportWidth - 48))
-        let horizontalInset = max(24, (viewportWidth - readableWidth) / 2)
+        let margin: CGFloat = viewportWidth < 500 ? 16 : 32
+        let readableWidth = min(settings.lineWidth, max(120, viewportWidth - margin * 2))
+        let horizontalInset = floor((viewportWidth - readableWidth) / 2)
         previewTextView.textContainer?.containerSize = NSSize(width: readableWidth, height: CGFloat.greatestFiniteMagnitude)
         previewTextView.textContainerInset = NSSize(width: horizontalInset, height: 32)
     }
@@ -1028,15 +1023,15 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         contentHost.frame = rootBounds
 
         var contentBounds = contentHost.bounds
-        if settings.showOutline {
+        if settings.showOutline && documentFormat == .markdown && (settings.mode != .reader || !editorTextView.string.isEmpty) {
             let outlineWidth = min(250, max(170, floor(contentBounds.width * 0.22)))
-            outlineScrollView.isHidden = false
+            outline.isHidden = false
             outlineDividerView.isHidden = false
-            outlineScrollView.frame = NSRect(x: contentBounds.minX, y: contentBounds.minY, width: outlineWidth, height: contentBounds.height)
+            outline.frame = NSRect(x: contentBounds.minX, y: contentBounds.minY, width: outlineWidth, height: contentBounds.height)
             outlineDividerView.frame = NSRect(x: contentBounds.minX + outlineWidth, y: contentBounds.minY, width: 1, height: contentBounds.height)
             contentBounds = NSRect(x: contentBounds.minX + outlineWidth + 1, y: contentBounds.minY, width: contentBounds.width - outlineWidth - 1, height: contentBounds.height)
         } else {
-            outlineScrollView.isHidden = true
+            outline.isHidden = true
             outlineDividerView.isHidden = true
         }
         switch settings.mode {
@@ -1064,7 +1059,22 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
         contentHost.layoutSubtreeIfNeeded()
         updatePreviewGeometry()
+        findCache?.fractions = nil
+        if let renderedImageWidth, renderedImageWidth != imageWidth, !previewScrollView.isHidden {
+            scheduleRender()
+        }
+        if let emptyReader {
+            let size = emptyReader.fittingSize
+            emptyReader.frame = NSRect(x: floor(contentBounds.midX - size.width / 2),
+                                       y: floor(contentBounds.midY - size.height / 2), width: size.width, height: size.height)
+        }
+        previewTextView.updateCopyButtons()
         scheduleFindOverviewUpdate()
+    }
+
+    private var imageWidth: CGFloat {
+        guard let container = previewTextView.textContainer else { return settings.lineWidth }
+        return max(120, container.containerSize.width - 2 * container.lineFragmentPadding)
     }
 
     private func scheduleRender() {
@@ -1073,10 +1083,13 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             self?.renderPreview()
         }
         renderWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: item)
+        let delay = settings.mode == .editor ? 0.2 : 0.05
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     @objc private func mermaidDiagramDidRender(_ notification: Notification) {
+        guard documentFormat == .markdown,
+              editorTextView.string.localizedCaseInsensitiveContains("mermaid") else { return }
         let clipView = previewScrollView.contentView
         let origin = clipView.bounds.origin
         renderPreview()
@@ -1086,29 +1099,67 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     private func renderPreview() {
+        renderWorkItem?.cancel()
+        renderWorkItem = nil
+        findCache = nil
         let baseURL = markdownDocument?.fileURL?.deletingLastPathComponent()
+        var renderSettings = settings
+        renderSettings.lineWidth = imageWidth
+        let selection = previewTextView.selectedRange()
         let result = DocumentRenderer.render(
             editorTextView.string,
             format: documentFormat,
-            settings: settings,
+            settings: renderSettings,
             baseURL: baseURL
         )
-        previewTextView.textStorage?.setAttributedString(result.attributedString)
-        previewTextView.setSelectedRange(NSRange(location: 0, length: 0))
+        let text = result.attributedString
+        renderedImageWidth = text.containsAttachments ? renderSettings.lineWidth : nil
+        previewTextView.textStorage?.setAttributedString(text)
+        previewTextView.setSelectedRange(NSIntersectionRange(selection, NSRange(location: 0, length: text.length)))
         headings = result.headings
         blocks = result.blocks
-        outlineTableView.reloadData()
+        outline.update(headings, palette: palette)
+        updateEmptyState()
+        if let location = pendingReadingLocation, location > 0 {
+            scrollTextView(previewTextView, in: previewScrollView, toCharacterLocation: location)
+        }
+        pendingReadingLocation = nil
+        updateReadingPosition()
         updateStatistics(result)
         scheduleFindOverviewUpdate()
     }
 
-    private func updateStatistics(_ result: DocumentRenderResult) {
-        guard settings.showStats else {
-            window?.subtitle = ""
-            return
+    private func updateEmptyState() {
+        let show = settings.mode == .reader && editorTextView.string.isEmpty && documentFormat == .markdown
+        if show && emptyReader == nil {
+            let placeholder = EmptyReaderView(target: self)
+            emptyReader = placeholder
+            contentHost.addSubview(placeholder)
+            refreshLayout()
+        } else if !show, let emptyReader {
+            emptyReader.removeFromSuperview()
+            self.emptyReader = nil
+            refreshLayout()
         }
+    }
+
+    private func updateReadingPosition() {
+        previewTextView.updateCopyButtons()
+        if !outline.isHidden {
+            let editing = settings.mode == .editor
+            outline.track(location: topLocation(in: editing ? editorTextView : previewTextView), inSource: editing)
+        }
+    }
+
+    private func updateStatistics(_ result: DocumentRenderResult) {
         let text = editorTextView.string
-        let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+        var words = 0
+        var inWord = false
+        for scalar in text.unicodeScalars {
+            let space = scalar.properties.isWhitespace
+            if !space && !inWord { words += 1 }
+            inWord = !space
+        }
         let tokens = max(1, text.utf8.count / 4)
 
         var parts: [String] = []
@@ -1117,9 +1168,15 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         } else if result.tasksTotal > 0 {
             parts.append("\(result.tasksCompleted)/\(result.tasksTotal) tasks")
         }
-        parts.append("\(formatCount(words)) words")
+        parts.append(words == 1 ? "1 word" : "\(formatCount(words)) words")
         parts.append("~\(formatCount(tokens)) tokens")
-        window?.subtitle = parts.joined(separator: "  ·  ")
+        subtitle = text.isEmpty ? "" : parts.joined(separator: "  ·  ")
+        updateSubtitle()
+    }
+
+    private func updateSubtitle() {
+        let value = findStatus ?? (settings.showStats ? subtitle : "")
+        if window?.subtitle != value { window?.subtitle = value }
     }
 
     private func formatCount(_ value: Int) -> String {
@@ -1129,7 +1186,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     func toggleStats() {
         settings.showStats.toggle()
         settings.save()
-        renderPreview()
+        updateSubtitle()
     }
 
     // Toggles the [ ]/[x] state of the task whose line starts at the given
@@ -1145,18 +1202,9 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         let lineRange = NSRange(location: lineStart, length: contentsEnd - lineStart)
         let line = source.substring(with: lineRange) as NSString
 
-        let replacement: String
-        var boxRange = line.range(of: "[ ]")
-        if boxRange.location != NSNotFound {
-            replacement = "[x]"
-        } else {
-            boxRange = line.range(of: "[x]")
-            if boxRange.location == NSNotFound {
-                boxRange = line.range(of: "[X]")
-            }
-            guard boxRange.location != NSNotFound else { return false }
-            replacement = "[ ]"
-        }
+        let boxRange = line.range(of: #"\[[ xX]\]"#, options: .regularExpression)
+        guard boxRange.location != NSNotFound else { return false }
+        let replacement = line.substring(with: boxRange) == "[ ]" ? "[x]" : "[ ]"
 
         let wasClean = !(markdownDocument?.isDocumentEdited ?? true)
         replaceEditorText(in: NSRange(location: lineStart + boxRange.location, length: boxRange.length), with: replacement)
@@ -1167,8 +1215,15 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
     }
 
     func toggleOutline() {
+        guard documentFormat == .markdown else { return }
+        let location = topLocation(in: previewTextView)
         settings.showOutline.toggle()
-        applySettings(renderImmediately: false)
+        settings.save()
+        refreshLayout()
+        if settings.mode != .editor && location > 0 {
+            scrollTextView(previewTextView, in: previewScrollView, toCharacterLocation: location)
+        }
+        updateReadingPosition()
     }
 
     func toggleHighlighterMode() {
@@ -1215,7 +1270,7 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
 
         let source = editorTextView.string as NSString
         var segments: [NSRange] = []
-        for block in blocks {
+        for block in blocks where block.supportsHighlight {
             let overlap = NSIntersectionRange(block.previewRange, selection)
             guard overlap.length > 0 else { continue }
             guard NSMaxRange(block.previewRange) <= previewText.length, NSMaxRange(block.sourceRange) <= source.length else { continue }
@@ -1382,17 +1437,13 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
         return NSRange(location: start, length: end - start)
     }
 
-    @objc private func outlineRowClicked(_ sender: Any?) {
-        let row = outlineTableView.clickedRow >= 0 ? outlineTableView.clickedRow : outlineTableView.selectedRow
-        guard row >= 0, row < headings.count else { return }
-        scroll(to: headings[row])
-    }
-
     // Jumps to the first heading whose title matches (case-insensitive, prefix
     // or substring). Retries briefly because the initial render is async.
     func jumpToHeading(named name: String, attempt: Int = 0) {
         let query = name.lowercased()
-        let match = headings.first { $0.title.lowercased().hasPrefix(query) }
+        let match = headings.first { $0.title.lowercased() == query }
+            ?? headings.first { $0.anchor == query }
+            ?? headings.first { $0.title.lowercased().hasPrefix(query) }
             ?? headings.first { $0.title.lowercased().contains(query) }
         if let match {
             scroll(to: match)
@@ -1413,50 +1464,56 @@ final class MarkdownWindowController: NSWindowController, NSTextViewDelegate, NS
             editorTextView.setSelectedRange(NSRange(location: location, length: 0))
             scrollTextView(editorTextView, in: editorScrollView, toCharacterLocation: location)
         }
+        // A short final section may not scroll all the way to the top.
+        if !outline.isHidden { outline.track(location: heading.previewRange.location, inSource: false) }
     }
 
     private func scrollTextView(_ textView: NSTextView, in scrollView: NSScrollView, toCharacterLocation location: Int) {
         guard let layoutManager = textView.layoutManager, let container = textView.textContainer else { return }
         let length = (textView.string as NSString).length
-        let safeLocation = max(0, min(location, max(0, length - 1)))
+        guard length > 0 else { return }
+        let safeLocation = max(0, min(location, length - 1))
         let glyphRange = layoutManager.glyphRange(forCharacterRange: NSRange(location: safeLocation, length: 1), actualCharacterRange: nil)
-        layoutManager.ensureLayout(for: container)
+        layoutManager.ensureLayout(forGlyphRange: glyphRange)
         var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: container)
         rect.origin.y += textView.textContainerInset.height
-        let target = NSPoint(x: 0, y: max(0, rect.minY - 14))
+        let target = NSPoint(x: 0, y: location == 0 ? 0 : max(0, rect.minY - 14))
         scrollView.contentView.scroll(to: target)
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    // MARK: - Outline table
-
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        headings.count
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row < headings.count else { return nil }
-        let heading = headings[row]
-
-        let cell = NSTableCellView()
-        let field = NSTextField(labelWithString: heading.title)
-        field.lineBreakMode = .byTruncatingTail
-        field.font = .systemFont(ofSize: heading.level <= 2 ? 12.5 : 12, weight: heading.level <= 2 ? .semibold : .regular)
-        field.textColor = heading.level <= 2 ? palette.foreground : palette.secondary
-        field.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(field)
-        NSLayoutConstraint.activate([
-            field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: CGFloat(12 + (heading.level - 1) * 13)),
-            field.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
-            field.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-        ])
-        return cell
-    }
-
     private func setMode(_ mode: ReadingMode) {
+        guard mode != settings.mode else { return }
+        if renderWorkItem != nil { renderPreview() }
+        let fromSource = settings.mode == .editor || (settings.mode == .split && window?.firstResponder === editorTextView)
+        let location = topLocation(in: fromSource ? editorTextView : previewTextView)
+        let anchor = blocks.first {
+            NSMaxRange(fromSource ? $0.sourceRange : $0.previewRange) >= location
+        } ?? blocks.last
         settings.mode = mode
-        applySettings(renderImmediately: false)
+        settings.save()
+        syncControls()
+        updateEmptyState()
+        refreshLayout()
+        if mode != .editor {
+            let target = fromSource ? anchor?.previewRange.location ?? 0 : location
+            scrollTextView(previewTextView, in: previewScrollView, toCharacterLocation: target)
+        }
+        if mode != .reader {
+            let target = fromSource ? location : anchor?.sourceRange.location ?? 0
+            if !fromSource && editorTextView.selectedRange().length == 0 {
+                editorTextView.setSelectedRange(NSRange(location: target, length: 0))
+            }
+            scrollTextView(editorTextView, in: editorScrollView, toCharacterLocation: target)
+        }
         focusActivePane()
+        updateReadingPosition()
+    }
+
+    func stepTextSize(by delta: Int) {
+        let sizes = ReadingSettings.fontSizeOptions
+        let next = (sizes.firstIndex(of: settings.fontSize) ?? 2) + delta
+        if sizes.indices.contains(next) { setReaderFontSize(sizes[next]) }
     }
 
     private func focusActivePane() {
@@ -1515,6 +1572,13 @@ extension NSToolbarItem.Identifier {
 
 private final class MarkdownRootView: NSView {}
 
+private final class FindScrollView: NSScrollView {
+    var onFindBarChange: (() -> Void)?
+    override var isFindBarVisible: Bool {
+        didSet { onFindBarChange?() }
+    }
+}
+
 private final class PaneHostView: NSView {
     weak var editorView: NSView?
     weak var previewView: NSView?
@@ -1543,12 +1607,6 @@ private struct FindNavigationTarget {
     let action: Selector?
 }
 
-private final class PassThroughTextField: NSTextField {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-}
-
 private final class FindOverviewMarkerView: NSView {
     var markerFractions: [CGFloat] = [] {
         didSet { needsDisplay = true }
@@ -1573,15 +1631,20 @@ private final class FindOverviewMarkerView: NSView {
         NSBezierPath(rect: NSRect(x: floor(bounds.midX), y: 0, width: 1, height: bounds.height)).fill()
 
         let markerHeight: CGFloat = 4
-        for (index, fraction) in markerFractions.enumerated() {
+        var lastY: CGFloat = -markerHeight
+        NSColor.systemYellow.setFill()
+        for fraction in markerFractions {
             let y = min(max(fraction * bounds.height - markerHeight / 2, 0), max(0, bounds.height - markerHeight))
+            guard y - lastY >= 1 else { continue }
+            lastY = y
+            let rect = NSRect(x: 1, y: y, width: max(2, bounds.width - 2), height: markerHeight)
+            NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
+        }
+        if let currentIndex, markerFractions.indices.contains(currentIndex) {
+            let y = min(max(markerFractions[currentIndex] * bounds.height - markerHeight / 2, 0), max(0, bounds.height - markerHeight))
             let rect = NSRect(x: 1, y: y, width: max(2, bounds.width - 2), height: markerHeight)
             let path = NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2)
-            if index == currentIndex {
-                NSColor.systemOrange.setFill()
-            } else {
-                NSColor.systemYellow.setFill()
-            }
+            NSColor.systemOrange.setFill()
             path.fill()
         }
     }
@@ -1609,6 +1672,60 @@ class FindTrackingTextView: NSTextView {
 }
 
 final class MarkerTextView: FindTrackingTextView {
+    private var copyButtons: [Int: NSButton] = [:]
+    private var positioningButtons = false
+
+    // Only keep controls for code that's on screen, even for long notebooks.
+    func updateCopyButtons() {
+        guard !positioningButtons, let textStorage, let layoutManager, let textContainer else { return }
+        positioningButtons = true
+        defer { positioningButtons = false }
+        var visible = Set<Int>()
+        if !isHiddenOrHasHiddenAncestor && textStorage.length > 0 && !visibleRect.isEmpty {
+            let origin = textContainerOrigin
+            let rect = visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+            let glyphs = layoutManager.glyphRange(forBoundingRect: rect, in: textContainer)
+            let chars = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+            textStorage.enumerateAttribute(.mdlightCodeBlock, in: chars, options: .longestEffectiveRangeNotRequired) { value, run, _ in
+                guard let range = (value as? NSValue)?.rangeValue, range.length > 0,
+                      run.location == range.location, visible.insert(range.location).inserted else { return }
+                let glyph = layoutManager.glyphIndexForCharacter(at: range.location)
+                let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                let button = copyButtons[range.location] ?? makeCopyButton(at: range.location)
+                button.frame = NSRect(x: origin.x + textContainer.containerSize.width - 39,
+                                      y: floor(origin.y + line.midY - 13), width: 26, height: 26)
+            }
+        }
+        for key in copyButtons.keys where !visible.contains(key) {
+            copyButtons.removeValue(forKey: key)?.removeFromSuperview()
+        }
+    }
+
+    private func makeCopyButton(at offset: Int) -> NSButton {
+        let image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy code") ?? NSImage()
+        let button = NSButton(image: image, target: self, action: #selector(copyBlock(_:)))
+        button.isBordered = false
+        button.tag = offset
+        button.toolTip = "Copy code"
+        button.contentTintColor = .secondaryLabelColor
+        copyButtons[offset] = button
+        addSubview(button)
+        return button
+    }
+
+    @objc private func copyBlock(_ button: NSButton) {
+        guard let storage = textStorage, button.tag < storage.length,
+              let range = (storage.attribute(.mdlightCodeBlock, at: button.tag, effectiveRange: nil) as? NSValue)?.rangeValue,
+              NSMaxRange(range) <= storage.length else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString((storage.string as NSString).substring(with: range), forType: .string)
+        button.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak button] in
+            button?.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy code")
+        }
+    }
+
     var onMouseSelection: (() -> Void)?
     var onTaskClick: ((Int) -> Bool)?
     var highlighterCursor: NSCursor? {
@@ -1631,6 +1748,9 @@ final class MarkerTextView: FindTrackingTextView {
             var fraction: CGFloat = 0
             let index = layoutManager.characterIndex(for: point, in: textContainer, fractionOfDistanceBetweenInsertionPoints: &fraction)
             if index < storage.length,
+               layoutManager.boundingRect(forGlyphRange: layoutManager.glyphRange(
+                   forCharacterRange: NSRange(location: index, length: 1), actualCharacterRange: nil
+               ), in: textContainer).insetBy(dx: -3, dy: -2).contains(point),
                let sourceLocation = storage.attribute(.mdlightTaskToggle, at: index, effectiveRange: nil) as? Int,
                onTaskClick(sourceLocation) {
                 return

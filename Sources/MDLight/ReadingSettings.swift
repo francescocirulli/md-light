@@ -111,7 +111,10 @@ struct ReaderPalette {
                 background: .textBackgroundColor,
                 foreground: .labelColor,
                 secondary: .secondaryLabelColor,
-                codeBackground: NSColor.controlBackgroundColor.withAlphaComponent(0.85),
+                codeBackground: NSColor(name: nil) { appearance in
+                    appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                        ? NSColor(hex: 0x303135) : NSColor(hex: 0xF1F4F7)
+                },
                 link: .linkColor,
                 codeKeyword: .systemRed,
                 codeString: .systemBlue,
@@ -124,11 +127,11 @@ struct ReaderPalette {
                 background: NSColor(hex: 0xFFFFFF),
                 foreground: NSColor(hex: 0x1F2328),
                 secondary: NSColor(hex: 0x57606A),
-                codeBackground: NSColor(hex: 0xF6F8FA),
+                codeBackground: NSColor(hex: 0xF2F5F8),
                 link: NSColor(hex: 0x0969DA),
                 codeKeyword: NSColor(hex: 0xCF222E),
                 codeString: NSColor(hex: 0x0A3069),
-                codeComment: NSColor(hex: 0x6E7781),
+                codeComment: NSColor(hex: 0x596573),
                 codeNumber: NSColor(hex: 0x0550AE),
                 marker: NSColor(hex: 0xFFF1A6)
             )
@@ -141,7 +144,7 @@ struct ReaderPalette {
                 link: NSColor(hex: 0x8A4B08),
                 codeKeyword: NSColor(hex: 0xA03E2D),
                 codeString: NSColor(hex: 0x3A6147),
-                codeComment: NSColor(hex: 0x94815F),
+                codeComment: NSColor(hex: 0x78643E),
                 codeNumber: NSColor(hex: 0x5C5299),
                 marker: NSColor(hex: 0xF2D98C)
             )

@@ -20,6 +20,7 @@ swiftc \
   "$ROOT_DIR/Sources/MDLight/MarkdownRenderer.swift" \
   "$ROOT_DIR/Sources/MDLight/JSONRenderer.swift" \
   "$ROOT_DIR/Sources/MDLight/DocumentRenderer.swift" \
+  "$ROOT_DIR/Tests/MarkdownRendererTests.swift" \
   "$ROOT_DIR/Tests/JSONRendererTests.swift" \
   -o "$TEST_BINARY"
 
