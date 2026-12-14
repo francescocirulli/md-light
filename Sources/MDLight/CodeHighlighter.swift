@@ -3,9 +3,16 @@ import AppKit
 enum CodeHighlighter {
     private struct LanguageSpec {
         let keywords: Set<String>
-        let lineComments: [String]
-        let blockComment: (start: String, end: String)?
+        let lineComments: [[Character]]
+        let blockComment: (start: [Character], end: [Character])?
         let stringDelimiters: Set<Character>
+
+        init(keywords: Set<String>, lineComments: [String], blockComment: (String, String)?, stringDelimiters: Set<Character>) {
+            self.keywords = keywords
+            self.lineComments = lineComments.map(Array.init)
+            self.blockComment = blockComment.map { (Array($0.0), Array($0.1)) }
+            self.stringDelimiters = stringDelimiters
+        }
     }
 
     private static let specs: [String: LanguageSpec] = {
@@ -92,76 +99,82 @@ enum CodeHighlighter {
 
     /// Returns nil when the language is unknown so callers can fall back to plain rendering.
     static func highlight(_ code: String, language: String, attributes: [NSAttributedString.Key: Any], palette: ReaderPalette) -> NSAttributedString? {
-        guard !language.isEmpty, let spec = specs[language] else { return nil }
-
         let output = NSMutableAttributedString()
+        return appendHighlighted(code, language: language, attributes: attributes, palette: palette, to: output) ? output : nil
+    }
+
+    static func appendHighlighted(_ code: String, language: String, attributes: [NSAttributedString.Key: Any],
+                                  palette: ReaderPalette, to output: NSMutableAttributedString) -> Bool {
+        guard !language.isEmpty, let spec = specs[language] else { return false }
         let chars = Array(code)
-        var index = 0
-        var plainStart = 0
+        let outputStart = output.length
+        output.append(NSAttributedString(string: code, attributes: attributes))
 
-        func flushPlain(upTo end: Int) {
-            guard end > plainStart else { return }
-            output.append(NSAttributedString(string: String(chars[plainStart..<end]), attributes: attributes))
+        // ASCII offsets match Character indices, except when CRLF is one Character.
+        // Index the UTF-16 boundaries only when the two layouts differ.
+        var offsets: [Int]?
+        if chars.count != code.utf8.count {
+            var positions = [0]
+            positions.reserveCapacity(chars.count + 1)
+            var offset = 0
+            for character in chars {
+                offset += character.utf16.count
+                positions.append(offset)
+            }
+            offsets = positions
         }
+        var index = 0
 
-        func appendToken(_ range: Range<Int>, color: NSColor) {
-            var tokenAttributes = attributes
-            tokenAttributes[.foregroundColor] = color
-            output.append(NSAttributedString(string: String(chars[range]), attributes: tokenAttributes))
+        func colorToken(_ range: Range<Int>, _ color: NSColor) {
+            let start = offsets?[range.lowerBound] ?? range.lowerBound
+            let end = offsets?[range.upperBound] ?? range.upperBound
+            output.addAttribute(.foregroundColor, value: color, range: NSRange(location: outputStart + start, length: end - start))
         }
 
         while index < chars.count {
             if spec.lineComments.contains(where: { matches(chars, at: index, token: $0) }) {
-                flushPlain(upTo: index)
                 var end = index
-                while end < chars.count, chars[end] != "\n" {
+                while end < chars.count, !chars[end].isNewline {
                     end += 1
                 }
-                appendToken(index..<end, color: palette.codeComment)
+                colorToken(index..<end, palette.codeComment)
                 index = end
-                plainStart = index
                 continue
             }
 
             if let block = spec.blockComment, matches(chars, at: index, token: block.start) {
-                flushPlain(upTo: index)
                 var end = index + block.start.count
                 while end < chars.count, !matches(chars, at: end, token: block.end) {
                     end += 1
                 }
                 end = min(chars.count, end + block.end.count)
-                appendToken(index..<end, color: palette.codeComment)
+                colorToken(index..<end, palette.codeComment)
                 index = end
-                plainStart = index
                 continue
             }
 
             if spec.stringDelimiters.contains(chars[index]) {
                 let quote = chars[index]
-                flushPlain(upTo: index)
                 var end = index + 1
-                while end < chars.count, chars[end] != quote, chars[end] != "\n" {
+                while end < chars.count, chars[end] != quote, !chars[end].isNewline {
                     end += chars[end] == "\\" ? 2 : 1
                 }
                 if end < chars.count, chars[end] == quote {
                     end += 1
                 }
                 end = min(end, chars.count)
-                appendToken(index..<end, color: palette.codeString)
+                colorToken(index..<end, palette.codeString)
                 index = end
-                plainStart = index
                 continue
             }
 
             if chars[index].isNumber, index == 0 || !isWordCharacter(chars[index - 1]) {
-                flushPlain(upTo: index)
-                var end = index
+                var end = index + 1
                 while end < chars.count, chars[end].isHexDigit || chars[end] == "." || chars[end] == "x" || chars[end] == "X" || chars[end] == "_" {
                     end += 1
                 }
-                appendToken(index..<end, color: palette.codeNumber)
+                colorToken(index..<end, palette.codeNumber)
                 index = end
-                plainStart = index
                 continue
             }
 
@@ -171,9 +184,7 @@ enum CodeHighlighter {
                     end += 1
                 }
                 if spec.keywords.contains(String(chars[index..<end])) {
-                    flushPlain(upTo: index)
-                    appendToken(index..<end, color: palette.codeKeyword)
-                    plainStart = end
+                    colorToken(index..<end, palette.codeKeyword)
                 }
                 index = end
                 continue
@@ -182,14 +193,12 @@ enum CodeHighlighter {
             index += 1
         }
 
-        flushPlain(upTo: chars.count)
-        return output
+        return true
     }
 
-    private static func matches(_ chars: [Character], at index: Int, token: String) -> Bool {
-        let tokenChars = Array(token)
-        guard index + tokenChars.count <= chars.count else { return false }
-        for offset in 0..<tokenChars.count where chars[index + offset] != tokenChars[offset] {
+    private static func matches(_ chars: [Character], at index: Int, token: [Character]) -> Bool {
+        guard index + token.count <= chars.count else { return false }
+        for offset in token.indices where chars[index + offset] != token[offset] {
             return false
         }
         return true

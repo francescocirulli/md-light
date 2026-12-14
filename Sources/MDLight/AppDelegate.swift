@@ -1,17 +1,24 @@
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var pendingFileOpens = 0
+    private var finishedLaunching = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenuBuilder.build()
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            guard NSApp.windows.isEmpty, NSDocumentController.shared.documents.isEmpty else { return }
-            NSDocumentController.shared.newDocument(nil)
-        }
+        finishedLaunching = true
+        DispatchQueue.main.async { self.showHomeIfNeeded() }
     }
 
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
-        true
+        // A file-open request can already be in progress when AppKit finishes launching.
+        false
+    }
+
+    private func showHomeIfNeeded() {
+        guard finishedLaunching, pendingFileOpens == 0,
+              NSApp.windows.isEmpty, NSDocumentController.shared.documents.isEmpty else { return }
+        NSDocumentController.shared.newDocument(nil)
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -29,32 +36,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let heading = components.queryItems?.first(where: { $0.name == "heading" })?.value
         let fileURL = URL(fileURLWithPath: (filePath as NSString).expandingTildeInPath)
 
-        NSDocumentController.shared.openDocument(withContentsOf: fileURL, display: true) { document, _, error in
+        openFile(at: fileURL, heading: heading)
+    }
+
+    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        openFile(at: URL(fileURLWithPath: filename))
+        return true
+    }
+
+    private func openFile(at url: URL, heading: String? = nil) {
+        pendingFileOpens += 1
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, error in
+            self.pendingFileOpens -= 1
             if let error {
                 NSAlert(error: error).runModal()
+                self.showHomeIfNeeded()
                 return
             }
-            NSApp.activate(ignoringOtherApps: true)
-            document?.windowControllers.first?.window?.makeKeyAndOrderFront(nil)
             if let heading, !heading.isEmpty,
                let controller = document?.windowControllers.first as? MarkdownWindowController {
                 controller.jumpToHeading(named: heading)
             }
         }
-    }
-
-    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
-        let url = URL(fileURLWithPath: filename)
-        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, error in
-            if let error {
-                NSAlert(error: error).runModal()
-                return
-            }
-            document?.showWindows()
-            document?.windowControllers.first?.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        return true
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

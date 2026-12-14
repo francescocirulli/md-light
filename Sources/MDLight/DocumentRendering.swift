@@ -27,6 +27,8 @@ struct DocumentRenderResult {
     /// The number of non-empty records in a line-delimited JSON document.
     let recordsCount: Int?
     var comments: [LocatedComment] = []
+    var pendingMermaidSources: Set<String> = []
+    var hasFencedBlocks = false
 }
 
 extension OutlineHeading {

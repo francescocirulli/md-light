@@ -65,7 +65,6 @@ final class MarkdownDocument: NSDocument {
         if let fileURL { RecentDocumentsStore.note(fileURL) }
         let controller = MarkdownWindowController(markdownDocument: self)
         addWindowController(controller)
-        controller.showWindow(self)
     }
 
     override func updateChangeCount(_ change: NSDocument.ChangeType) {
@@ -147,6 +146,9 @@ final class MarkdownDocument: NSDocument {
         let width = printInfo.paperSize.width - printInfo.leftMargin - printInfo.rightMargin
         settings.lineWidth = width
         let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 1))
+        if documentFormat == .markdown {
+            textView.textContainer?.replaceLayoutManager(MarkdownLayoutManager())
+        }
         textView.minSize = .zero
         textView.maxSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true

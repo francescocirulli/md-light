@@ -43,7 +43,7 @@ History stays in local app preferences. The first launch imports the Markdown pa
 
 ### Reading
 
-- **Three view modes** — Reader, Editor, and Split (`Cmd-1/2/3` or the toolbar icons). The editor is plain monospaced Markdown; the reader is fully rendered.
+- **Three view modes** — Preview, Markdown, and Split (`Cmd-1/2/3` or the toolbar). Preview renders the document in a reading column. Markdown opens the monospaced source editor with syntax highlighting and line numbers.
 - **Native titlebar toolbar** — outline toggle, view mode, highlighter, find, and an **Aa** popover with the reading settings: font (Sans / Serif / Mono), size, line width (Narrow to Full), and theme (System / Light / Sepia / Dark). All settings persist.
 - **Document outline** — press `Cmd-0` to see the current section and filter headings. Click a heading to jump to it, or press Return in the filter to jump to the first match. In Split mode, both panes jump together.
 - **Reading position** — switching views keeps the corresponding block in view. Use `Cmd-Equals` and `Cmd-Minus` to change text size without leaving the keyboard.
@@ -138,7 +138,7 @@ This lets an agent end its work with a link that opens the exact section it want
 
 | Shortcut | Action |
 |----------|--------|
-| `Cmd-1` / `Cmd-2` / `Cmd-3` | Reader / Editor / Split mode |
+| `Cmd-1` / `Cmd-2` / `Cmd-3` | Preview / Markdown source / Split mode |
 | `Cmd-0` | Toggle outline sidebar |
 | `Cmd-Option-T` | Show or hide the toolbar in this document |
 | `Cmd-Equals` / `Cmd-Minus` | Increase / decrease text size |

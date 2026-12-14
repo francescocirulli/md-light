@@ -16,7 +16,7 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
-cp "$ROOT_DIR/Resources/mermaid.min.js" "$RESOURCES_DIR/mermaid.min.js"
+compression_tool -encode -a lzfse -i "$ROOT_DIR/Resources/mermaid.min.js" -o "$RESOURCES_DIR/mermaid.min.js.lzfse"
 cp "$ROOT_DIR/Resources/Mermaid-LICENSE.txt" "$RESOURCES_DIR/Mermaid-LICENSE.txt"
 
 swiftc \
@@ -30,6 +30,7 @@ swiftc \
   "$ROOT_DIR"/Sources/MDLight/*.swift \
   -o "$MACOS_DIR/$APP_NAME"
 
+strip -x "$MACOS_DIR/$APP_NAME"
 codesign --force --deep --sign - "$APP_DIR" >/dev/null
 
 echo "$APP_DIR"

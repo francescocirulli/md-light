@@ -39,6 +39,16 @@ enum MarkdownRendererTests {
         let block = code.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
         expect(block?.textBlocks.count == 1 && code.string.hasSuffix("End\n"), "uses one native text block for multiline code")
 
+        let palette = ReaderPalette.palette(for: .light)
+        let unicodeCode = "// 🧪\r\nlet café = ٤"
+        let colored = CodeHighlighter.highlight(unicodeCode, language: "swift", attributes: [:], palette: palette)
+        expect(colored?.string == unicodeCode, "syntax highlighting preserves Unicode and CRLF")
+        for (token, color) in [("let", palette.codeKeyword), ("٤", palette.codeNumber)] {
+            let offset = (unicodeCode as NSString).range(of: token).location
+            let renderedColor = colored?.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor
+            expect(renderedColor == color, "colors \(token) at its UTF-16 position")
+        }
+
         let table = render("Left | Right\n--- | ---:\na\\|b | 2").attributedString
         expect(table.string.contains("a|b\n2") && !table.string.contains("---"), "tables accept optional outer pipes and escaped pipes")
         let right = (table.string as NSString).range(of: "Right")

@@ -7,6 +7,7 @@ extension NSAttributedString.Key {
     /// Present on task-list checkbox glyphs; the value is the UTF-16 offset of
     /// the task's line in the markdown source.
     static let mdlightTaskToggle = NSAttributedString.Key("MDLightTaskToggle")
+    static let mdlightInlineCode = NSAttributedString.Key("MDLightInlineCode")
 }
 
 enum MarkdownRenderer {
@@ -31,7 +32,7 @@ enum MarkdownRenderer {
             bodyFont: bodyFont,
             boldFont: font(bodyFont, with: .boldFontMask),
             italicFont: font(bodyFont, with: .italicFontMask),
-            codeFont: .monospacedSystemFont(ofSize: max(12, settings.fontSize - 1), weight: .regular),
+            codeFont: .monospacedSystemFont(ofSize: max(11, settings.fontSize * 0.87), weight: .regular),
             palette: palette,
             baseURL: baseURL,
             maxImageWidth: settings.lineWidth
@@ -59,7 +60,7 @@ enum MarkdownRenderer {
         }
         var comments = review.comments
         let commentOffsets = Set(comments.map { $0.sourceRange.location })
-        let bodyStyle = paragraph(spacingAfter: settings.fontSize * 0.75, lineHeightMultiple: 1.24)
+        let bodyStyle = paragraph(spacingAfter: settings.fontSize * 0.85, lineHeightMultiple: 1.36)
         let headingFonts = (1...6).map { headingFont(level: $0, settings: settings) }
         var index = 0
 
@@ -67,6 +68,8 @@ enum MarkdownRenderer {
         var blocks: [RenderedBlock] = []
         var tasksTotal = 0
         var tasksCompleted = 0
+        var pendingMermaidSources = Set<String>()
+        var hasFencedBlocks = false
 
         func sourceRange(fromLine first: Int, toLine last: Int) -> NSRange {
             NSRange(location: lineOffsets[first], length: lineOffsets[last] + lines[last].utf16.count - lineOffsets[first])
@@ -81,6 +84,7 @@ enum MarkdownRenderer {
             let trimmed = trim(line)
 
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                hasFencedBlocks = true
                 let startLine = index
                 let start = output.length
                 let fence = String(trimmed.prefix { $0 == trimmed.first })
@@ -102,7 +106,9 @@ enum MarkdownRenderer {
                 }
                 let code = codeLines.joined(separator: "\n")
                 if language == "mermaid" {
-                    appendMermaidBlock(code, to: output, style: style, theme: settings.theme)
+                    if appendMermaidBlock(code, to: output, style: style, theme: settings.theme) {
+                        pendingMermaidSources.insert(code)
+                    }
                 } else {
                     appendCodeBlock(code, to: output, style: style, language: language)
                 }
@@ -127,8 +133,9 @@ enum MarkdownRenderer {
             }
             if let heading {
                 let renderedStart = output.length
-                let before = renderedStart == 0 ? 0 : settings.fontSize * (heading.level <= 2 ? 0.9 : 0.55)
-                let headingStyle = paragraph(spacingBefore: before, spacingAfter: 10, lineHeightMultiple: 1.06)
+                let before = renderedStart == 0 ? 0 : settings.fontSize * (heading.level <= 2 ? 1.15 : 0.8)
+                let after = settings.fontSize * (heading.level == 1 ? 0.85 : 0.52)
+                let headingStyle = paragraph(spacingBefore: before, spacingAfter: after, lineHeightMultiple: 1.1)
                 appendInline(heading.text, to: output, baseFont: headingFonts[heading.level - 1], paragraph: headingStyle, style: style)
                 let previewRange = NSRange(location: renderedStart, length: output.length - renderedStart)
                 headings.append(OutlineHeading(
@@ -147,8 +154,9 @@ enum MarkdownRenderer {
                 let rule = NSTextBlock()
                 rule.setContentWidth(100, type: .percentageValueType)
                 rule.setWidth(1, type: .absoluteValueType, for: .border, edge: .minY)
-                rule.setBorderColor(palette.secondary.withAlphaComponent(0.3))
+                rule.setBorderColor(palette.foreground.withAlphaComponent(0.16))
                 rule.setWidth(8, type: .absoluteValueType, for: .margin, edge: .minY)
+                rule.setWidth(8, type: .absoluteValueType, for: .margin, edge: .maxY)
                 let ruleStyle = NSMutableParagraphStyle()
                 ruleStyle.textBlocks = [rule]
                 appendRaw("\n", to: output, font: .systemFont(ofSize: 10), color: palette.secondary, paragraph: ruleStyle, background: nil)
@@ -171,7 +179,9 @@ enum MarkdownRenderer {
                         tasksCompleted += 1
                     }
                 }
-                let textRange = appendListItem(listItem, to: output, style: style, taskSourceLocation: isTask ? lineOffsets[start] : nil)
+                let endsList = index + 1 == lines.count || parseListItem(lines[index + 1]) == nil
+                let textRange = appendListItem(listItem, to: output, style: style, endsList: endsList,
+                                               taskSourceLocation: isTask ? lineOffsets[start] : nil)
                 blocks.append(RenderedBlock(previewRange: textRange, sourceRange: sourceRange(fromLine: start, toLine: index)))
                 index += 1
                 continue
@@ -236,14 +246,16 @@ enum MarkdownRenderer {
             tasksTotal: tasksTotal,
             tasksCompleted: tasksCompleted,
             recordsCount: nil,
-            comments: comments
+            comments: comments,
+            pendingMermaidSources: pendingMermaidSources,
+            hasFencedBlocks: hasFencedBlocks
         )
     }
 
-    private static func appendInline(_ text: String, to output: NSMutableAttributedString, baseFont: NSFont, paragraph: NSParagraphStyle, style: Style) {
+    private static func appendInline(_ text: String, to output: NSMutableAttributedString, baseFont: NSFont, paragraph: NSParagraphStyle, style: Style, color: NSColor? = nil) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: baseFont,
-            .foregroundColor: style.palette.foreground,
+            .foregroundColor: color ?? style.palette.foreground,
             .paragraphStyle: paragraph
         ]
         let parsed = parseInline(text, attributes: attributes, style: style)
@@ -251,19 +263,20 @@ enum MarkdownRenderer {
     }
 
     @discardableResult
-    private static func appendListItem(_ item: (marker: String, text: String, indent: Int), to output: NSMutableAttributedString, style: Style, taskSourceLocation: Int? = nil) -> NSRange {
+    private static func appendListItem(_ item: (marker: String, text: String, indent: Int), to output: NSMutableAttributedString, style: Style, endsList: Bool, taskSourceLocation: Int? = nil) -> NSRange {
         let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineHeightMultiple = 1.18
-        paragraphStyle.paragraphSpacing = 6
+        paragraphStyle.lineHeightMultiple = 1.28
+        paragraphStyle.paragraphSpacing = style.bodyFont.pointSize * (endsList ? 0.85 : 0.25)
         paragraphStyle.firstLineHeadIndent = CGFloat(min(item.indent, 6)) * style.bodyFont.pointSize * 1.15
-        let markerWidth = item.marker.count == 1 ? style.bodyFont.pointSize * 0.9
-            : (item.marker as NSString).size(withAttributes: [.font: style.boldFont]).width
-        paragraphStyle.headIndent = paragraphStyle.firstLineHeadIndent + max(21, ceil(markerWidth) + 9)
+        let markerFont = NSFont.monospacedDigitSystemFont(ofSize: style.bodyFont.pointSize * 0.9, weight: .medium)
+        let markerWidth = (item.marker as NSString).size(withAttributes: [.font: markerFont]).width
+        paragraphStyle.headIndent = paragraphStyle.firstLineHeadIndent + max(23, ceil(markerWidth) + 8)
         paragraphStyle.tabStops = [NSTextTab(textAlignment: .left, location: paragraphStyle.headIndent)]
 
         let prefix = "\(item.marker)\t"
         let prefixStart = output.length
-        appendRaw(prefix, to: output, font: style.boldFont, color: style.palette.link, paragraph: paragraphStyle, background: nil)
+        let markerColor = item.marker == "☑" ? style.palette.link : style.palette.secondary
+        appendRaw(prefix, to: output, font: markerFont, color: markerColor, paragraph: paragraphStyle, background: nil)
         if let taskSourceLocation {
             let markerRange = NSRange(location: prefixStart, length: (item.marker as NSString).length)
             output.addAttribute(.mdlightTaskToggle, value: taskSourceLocation, range: markerRange)
@@ -279,16 +292,16 @@ enum MarkdownRenderer {
     @discardableResult
     private static func appendQuote(_ text: String, to output: NSMutableAttributedString, style: Style) -> NSRange {
         let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineHeightMultiple = 1.18
+        paragraphStyle.lineHeightMultiple = 1.32
         let block = NSTextBlock()
         block.setContentWidth(100, type: .percentageValueType)
-        block.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
-        block.setBorderColor(style.palette.link.withAlphaComponent(0.65))
-        block.setWidth(15, type: .absoluteValueType, for: .padding, edge: .minX)
-        block.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
+        block.setWidth(2, type: .absoluteValueType, for: .border, edge: .minX)
+        block.setBorderColor(style.palette.foreground.withAlphaComponent(0.24))
+        block.setWidth(14, type: .absoluteValueType, for: .padding, edge: .minX)
+        block.setWidth(12, type: .absoluteValueType, for: .margin, edge: .maxY)
         paragraphStyle.textBlocks = [block]
         let textStart = output.length
-        appendInline(text, to: output, baseFont: style.italicFont, paragraph: paragraphStyle, style: style)
+        appendInline(text, to: output, baseFont: style.bodyFont, paragraph: paragraphStyle, style: style, color: style.palette.secondary)
         let textRange = NSRange(location: textStart, length: output.length - textStart)
         appendNewline(to: output, style: style)
         return textRange
@@ -296,11 +309,12 @@ enum MarkdownRenderer {
 
     private static func appendCodeBlock(_ code: String, to output: NSMutableAttributedString, style: Style, language: String = "") {
         let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineHeightMultiple = 1.16
+        paragraphStyle.lineHeightMultiple = 1.28
         let block = CodeBlock()
         block.setContentWidth(100, type: .percentageValueType)
         block.backgroundColor = style.palette.codeBackground
-        block.setWidth(12, type: .absoluteValueType, for: .padding)
+        block.setBorderColor(style.palette.foreground.withAlphaComponent(0.12))
+        block.setWidth(14, type: .absoluteValueType, for: .padding)
         block.setWidth(42, type: .absoluteValueType, for: .padding, edge: .maxX)
         block.setWidth(12, type: .absoluteValueType, for: .margin, edge: .maxY)
         paragraphStyle.textBlocks = [block]
@@ -312,15 +326,14 @@ enum MarkdownRenderer {
             .paragraphStyle: paragraphStyle,
             .mdlightCodeBlock: NSValue(range: NSRange(location: output.length, length: code.utf16.count))
         ]
-        if let highlighted = CodeHighlighter.highlight(body, language: language, attributes: attributes, palette: style.palette) {
-            output.append(highlighted)
-        } else {
+        if !CodeHighlighter.appendHighlighted(body, language: language, attributes: attributes, palette: style.palette, to: output) {
             output.append(NSAttributedString(string: body, attributes: attributes))
         }
         appendNewline(to: output, style: style)
     }
 
-    private static func appendMermaidBlock(_ source: String, to output: NSMutableAttributedString, style: Style, theme: ReaderTheme) {
+    /// Returns true while the diagram is queued for rendering.
+    private static func appendMermaidBlock(_ source: String, to output: NSMutableAttributedString, style: Style, theme: ReaderTheme) -> Bool {
         switch MermaidRenderer.shared.image(for: source, theme: theme, palette: style.palette) {
         case .ready(let rawImage):
             let image = mermaidCardImage(rawImage, maxWidth: style.maxImageWidth, palette: style.palette)
@@ -341,6 +354,7 @@ enum MarkdownRenderer {
             let loadingStyle = paragraph(spacingBefore: 8, spacingAfter: 10)
             appendRaw("Rendering Mermaid diagram…", to: output, font: style.italicFont, color: style.palette.secondary, paragraph: loadingStyle, background: style.palette.codeBackground)
             appendNewline(to: output, style: style)
+            return true
 
         case .failed(let message):
             let errorStyle = paragraph(spacingBefore: 8, spacingAfter: 4)
@@ -348,6 +362,7 @@ enum MarkdownRenderer {
             appendNewline(to: output, style: style)
             appendCodeBlock(source, to: output, style: style, language: "mermaid")
         }
+        return false
     }
 
     private static func mermaidCardImage(_ source: NSImage, maxWidth: CGFloat, palette: ReaderPalette) -> NSImage {
@@ -391,7 +406,7 @@ enum MarkdownRenderer {
         table.numberOfColumns = columnCount
         table.setContentWidth(100, type: .percentageValueType)
 
-        let borderColor = style.palette.secondary.withAlphaComponent(0.22)
+        let borderColor = style.palette.foreground.withAlphaComponent(0.14)
 
         for (rowIndex, row) in rows.enumerated() {
             let isHeader = hasHeader && rowIndex == 0
@@ -399,14 +414,14 @@ enum MarkdownRenderer {
                 let block = NSTextTableBlock(table: table, startingRow: rowIndex, rowSpan: 1, startingColumn: column, columnSpan: 1)
                 block.setBorderColor(borderColor)
                 block.setWidth(1, type: .absoluteValueType, for: .border)
-                block.setWidth(9, type: .absoluteValueType, for: .padding)
+                block.setWidth(10, type: .absoluteValueType, for: .padding)
                 if isHeader {
                     block.backgroundColor = style.palette.codeBackground
                 }
 
                 let paragraphStyle = NSMutableParagraphStyle()
                 paragraphStyle.textBlocks = [block]
-                paragraphStyle.lineHeightMultiple = 1.1
+                paragraphStyle.lineHeightMultiple = 1.19
                 paragraphStyle.alignment = column < alignments.count ? alignments[column] : .left
 
                 let attributes: [NSAttributedString.Key: Any] = [
@@ -505,7 +520,7 @@ enum MarkdownRenderer {
                     }
                     var codeAttributes = attributes
                     codeAttributes[.font] = style.codeFont
-                    codeAttributes[.backgroundColor] = style.palette.codeBackground
+                    codeAttributes[.mdlightInlineCode] = codeAttributes.removeValue(forKey: .backgroundColor) ?? style.palette.codeBackground
                     output.append(NSAttributedString(string: String(code), attributes: codeAttributes))
                     remaining = rest[end.upperBound...]
                 } else {
@@ -761,7 +776,13 @@ enum MarkdownRenderer {
             var nested = attributes
             let currentFont = (attributes[.font] as? NSFont) ?? style.bodyFont
             if !delimiter.traits.isEmpty {
-                nested[.font] = font(currentFont, with: delimiter.traits)
+                if currentFont === style.bodyFont && delimiter.traits == .boldFontMask {
+                    nested[.font] = style.boldFont
+                } else if currentFont === style.bodyFont && delimiter.traits == .italicFontMask {
+                    nested[.font] = style.italicFont
+                } else {
+                    nested[.font] = font(currentFont, with: delimiter.traits)
+                }
             }
             if delimiter.strike {
                 nested[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
@@ -894,13 +915,16 @@ enum MarkdownRenderer {
 
     private static func isBlockStart(_ line: String) -> Bool {
         let trimmed = trim(line)
-        return trimmed.hasPrefix("#")
-            || trimmed.hasPrefix("```")
-            || trimmed.hasPrefix("~~~")
-            || parseListItem(line) != nil
-            || parseBlockquote(line) != nil
-            || isHorizontalRule(trimmed)
-            || looksLikeTableRow(line)
+        guard let first = trimmed.first else { return false }
+        switch first {
+        case "#", ">": return true
+        case "`": return trimmed.hasPrefix("```")
+        case "~": return trimmed.hasPrefix("~~~")
+        case "|": return looksLikeTableRow(trimmed)
+        case "_": return isHorizontalRule(trimmed)
+        case "-", "*": return isHorizontalRule(trimmed) || parseListItem(line) != nil
+        default: return (first == "+" || first.isNumber) && parseListItem(line) != nil
+        }
     }
 
     private static func isHorizontalRule(_ trimmed: String) -> Bool {
@@ -910,7 +934,7 @@ enum MarkdownRenderer {
 
     private static func looksLikeTableRow(_ line: String) -> Bool {
         let trimmed = trim(line)
-        return trimmed.hasPrefix("|") && trimmed.hasSuffix("|") && trimmed.filter { $0 == "|" }.count >= 2
+        return trimmed.hasPrefix("|") && trimmed.hasSuffix("|") && trimmed.utf8.count > 1
     }
 
     private static func paragraph(spacingBefore: CGFloat = 0, spacingAfter: CGFloat = 0, lineHeightMultiple: CGFloat = 1.15) -> NSParagraphStyle {
@@ -937,13 +961,17 @@ enum MarkdownRenderer {
     private static func headingFont(level: Int, settings: ReadingSettings) -> NSFont {
         let multiplier: CGFloat
         switch level {
-        case 1: multiplier = 2.0
-        case 2: multiplier = 1.55
-        case 3: multiplier = 1.28
-        case 4: multiplier = 1.12
+        case 1: multiplier = 1.82
+        case 2: multiplier = 1.42
+        case 3: multiplier = 1.18
+        case 4: multiplier = 1.08
         default: multiplier = 1.0
         }
-        return font(baseFont(settings.font, size: settings.fontSize * multiplier), with: .boldFontMask)
+        let size = settings.fontSize * multiplier
+        if settings.font == .sans {
+            return .systemFont(ofSize: size, weight: level == 1 ? .bold : .semibold)
+        }
+        return font(baseFont(settings.font, size: size), with: .boldFontMask)
     }
 
     private static func font(_ font: NSFont, with trait: NSFontTraitMask) -> NSFont {
@@ -952,10 +980,14 @@ enum MarkdownRenderer {
 }
 
 private final class CodeBlock: NSTextBlock {
-    override func drawBackground(withFrame frameRect: NSRect, in controlView: NSView, characterRange charRange: NSRange, layoutManager: NSLayoutManager) {
+    override func drawBackground(withFrame frameRect: NSRect, in controlView: NSView?, characterRange charRange: NSRange, layoutManager: NSLayoutManager) {
         backgroundColor?.setFill()
-        var rect = frameRect.insetBy(dx: 1, dy: 0)
+        var rect = frameRect.insetBy(dx: 0.5, dy: 0.5)
         rect.size.height -= width(for: .margin, edge: .maxY)
-        NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
+        let outline = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        outline.fill()
+        borderColor(for: .minX)?.setStroke()
+        outline.lineWidth = 1
+        outline.stroke()
     }
 }
